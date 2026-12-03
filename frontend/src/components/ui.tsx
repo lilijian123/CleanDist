@@ -42,8 +42,8 @@ export function Panel({title, children}: {title:string; children:ReactNode}) {
   return <section className="panel"><h2>{title}</h2>{children}</section>
 }
 
-export function Confirm({title, children, confirm, close, onConfirm, busy, required = true}: {
-  title:string; children:ReactNode; confirm:string; close:() => void; onConfirm:()=>void; busy:boolean; required?:boolean
+export function Confirm({title, children, confirm, close, onConfirm, busy, required = true, confirmDisabled = false, danger = false}: {
+  title:string; children:ReactNode; confirm:string; close:() => void; onConfirm:()=>void; busy:boolean; required?:boolean; confirmDisabled?:boolean; danger?:boolean
 }) {
   const [checked, setChecked] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
@@ -56,7 +56,7 @@ export function Confirm({title, children, confirm, close, onConfirm, busy, requi
     <h2>{title}</h2>{children}
     {required && <label className="row"><input type="checkbox" checked={checked} onChange={(event)=>setChecked(event.target.checked)}/>我已核对上述信息</label>}
     {busy && <p role="status">正在执行，请等待操作完成。</p>}
-    <div className="row"><button onClick={close} disabled={busy}>取消</button><button className="primary" onClick={onConfirm} disabled={busy || (required && !checked)}>{confirm}</button></div>
+    <div className="row"><button onClick={close} disabled={busy}>取消</button><button className={danger ? "danger" : "primary"} onClick={onConfirm} disabled={busy || confirmDisabled || (required && !checked)}>{confirm}</button></div>
   </dialog>
 }
 

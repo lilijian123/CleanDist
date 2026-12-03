@@ -4,5 +4,5 @@ fn main() {
             tauri_build::AppManifest::new().commands(&["desktop_call", "export_trace"]),
         ),
     )
-    .expect("build CleanDist Tauri assets");
+    .expect("build ReDesk Tauri assets");
 }

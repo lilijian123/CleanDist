@@ -1,4 +1,5 @@
 """只读目录快照，以及经用户确认并重新校验的回收站操作。"""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -123,6 +124,26 @@ def validate_plain_path(path):
     return path
 
 
+_LINUX_VIRTUAL = tuple(map(Path, ('/proc', '/sys', '/dev', '/run')))
+_LINUX_PROTECTED = _LINUX_VIRTUAL + tuple(map(Path, (
+    '/usr', '/etc', '/lib', '/lib64', '/bin', '/sbin', '/boot',
+    '/var/lib/dpkg', '/var/lib/snapd', '/var/lib/flatpak', '/var/lib/apt',
+)))
+
+
+def protected_cleanup_path(path):
+    return system.NAME == 'Linux' and any(
+        Path(path).is_relative_to(root) for root in _LINUX_PROTECTED
+    )
+
+
+def validate_cleanup_path(path):
+    path = validate_plain_path(path)
+    if path == Path(path.anchor) or protected_cleanup_path(path):
+        raise ValueError(f'受保护的位置不能通过文件清理修改：{path}')
+    return path
+
+
 def free_disk_bytes(root):
     try:
         return shutil.disk_usage(root).free
@@ -137,10 +158,13 @@ class ScanProgress:
     directories: int
     elapsed: float
     backend: str
+    skipped: int = 0
 
 
-def scan_directory(root, cancel=None, limit=None, progress=None, *, backend='auto', minimum_bytes=0):
+def scan_directory(root, cancel=None, limit=None, progress=None, *, backend='auto', minimum_bytes=0, exclude_paths=(), workers=1):
     root = validate_plain_path(root)
+    if system.NAME == 'Linux' and any(root.is_relative_to(path) for path in _LINUX_VIRTUAL):
+        raise ValueError('不扫描虚拟文件系统')
     if not root.is_dir():
         raise ValueError('请选择一个可访问的目录')
     if limit is not None and limit <= 0:
@@ -152,20 +176,19 @@ def scan_directory(root, cancel=None, limit=None, progress=None, *, backend='aut
             return native_snapshot
     start = time.monotonic()
     records, errors, stack = {}, [], [root]
+    root_device = root.stat().st_dev if system.NAME == 'Linux' else None
     directories = []
     skipped = 0
     truncated = False
     last_report = 0
     prefix_length = len(str(root).rstrip('\\/')) + 1
-    while stack and not cancel.is_set() and not truncated:
-        directory = stack.pop()
+    def inspect(directory):
+        children, found, failures = [], [], []
+        omitted = 0
         try:
-            # 进入目录前再次校验，不能仅依赖发现目录时的检查。
-            if system.is_link(directory.lstat()):
-                skipped += 1
-                continue
-            if directory != root:
-                directories.append(directory.relative_to(root).as_posix())
+            directory_info = directory.lstat()
+            if system.is_link(directory_info) or (root_device is not None and directory_info.st_dev != root_device):
+                return False, children, found, failures, 1
             with os.scandir(directory) as entries:
                 for entry in entries:
                     if cancel.is_set():
@@ -173,40 +196,59 @@ def scan_directory(root, cancel=None, limit=None, progress=None, *, backend='aut
                     try:
                         info = entry.stat(follow_symlinks=False)
                         if system.is_link(info):
-                            skipped += 1
+                            omitted += 1
                         elif stat.S_ISDIR(info.st_mode):
-                            stack.append(Path(entry.path))
+                            child = Path(entry.path)
+                            if child in exclude_paths:
+                                continue
+                            if root_device is not None and (info.st_dev != root_device or child in _LINUX_VIRTUAL):
+                                omitted += 1
+                            else:
+                                children.append(child)
                         elif stat.S_ISREG(info.st_mode):
                             if info.st_size < minimum_bytes:
                                 continue
-                            if limit is not None and len(records) >= limit:
-                                truncated = True
-                                break
-                            # 枚举可低成本获取文件大小和时间；仅对用户选中的
-                            # 待清理文件读取并绑定当前文件身份。
                             relative = entry.path[prefix_length:].replace(os.sep, '/')
-                            record = FileRecord(root, relative, info.st_size, info.st_mtime_ns,
-                                                info.st_dev, info.st_ino, info.st_ctime_ns)
-                            records[record.relative] = record
+                            found.append(FileRecord(root, relative, info.st_size, info.st_mtime_ns,
+                                                    info.st_dev, info.st_ino, info.st_ctime_ns))
+                            if limit is not None and len(found) > limit:
+                                break
                         else:
-                            skipped += 1
+                            omitted += 1
                     except OSError as error:
-                        skipped += 1
-                        if len(errors) < 5:
-                            errors.append(f'{entry.path}: {error}')
-            now = time.monotonic()
-            if progress and now - last_report >= .25:
-                progress(ScanProgress('兼容扫描', len(records), len(directories), now - start, 'python'))
-                last_report = now
+                        omitted += 1
+                        if len(failures) < 100:
+                            failures.append(f'{entry.path}: {error}')
+            return True, children, found, failures, omitted
         except OSError as error:
             if directory == root:
                 raise ValueError(f'无法读取所选目录：{error}') from error
-            skipped += 1
-            if len(errors) < 5:
-                errors.append(f'{directory}: {error}')
+            return False, children, found, [*failures, f'{directory}: {error}'], omitted + 1
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        while stack and not cancel.is_set() and not truncated:
+            pending = [stack.pop() for _ in range(min(workers, len(stack)))]
+            for directory, result in zip(pending, executor.map(inspect, pending)):
+                opened, children, found, failures, omitted = result
+                if opened and directory != root:
+                    directories.append(directory.relative_to(root).as_posix())
+                stack.extend(children)
+                skipped += omitted
+                errors.extend(failures[:max(0, 100 - len(errors))])
+                for record in found:
+                    if limit is not None and len(records) >= limit:
+                        truncated = True
+                        break
+                    records[record.relative] = record
+                if truncated or cancel.is_set():
+                    break
+            now = time.monotonic()
+            if progress and now - last_report >= .25:
+                progress(ScanProgress('扫描目录', len(records), len(directories), now - start, 'python', skipped))
+                last_report = now
     cancelled = cancel.is_set()
     if progress:
-        progress(ScanProgress('扫描完成', len(records), len(directories), time.monotonic() - start, 'python'))
+        progress(ScanProgress('扫描完成', len(records), len(directories), time.monotonic() - start, 'python', skipped))
     return DirectorySnapshot(root, records, not (skipped or truncated or cancelled),
                              skipped, tuple(errors), cancelled, truncated, time.time(),
                              time.monotonic() - start, free_disk_bytes(root), tuple(directories))
@@ -267,7 +309,10 @@ def prepare_cleanup(root, records, *, risk_notes=()):
         raise ValueError('请先勾选需要处理的文件')
     if len({os.path.normcase(str(record.path)) for record in records}) != len(records):
         raise ValueError('清理清单包含重复文件')
-    return CleanupPlan(root, tuple(validate_record(root, record, bind=True) for record in records), tuple(risk_notes))
+    bound = tuple(validate_record(root, record, bind=True) for record in records)
+    if any(protected_cleanup_path(record.path) for record in bound):
+        raise ValueError('受保护的位置不能通过文件清理修改')
+    return CleanupPlan(root, bound, tuple(risk_notes))
 
 
 def execute_cleanup(plan, recycler=None):
@@ -277,6 +322,8 @@ def execute_cleanup(plan, recycler=None):
     results = []
     for record in plan.records:
         try:
+            if protected_cleanup_path(record.path):
+                raise ValueError('受保护的位置不能通过文件清理修改')
             validate_record(plan.root, record)
         except (OSError, ValueError) as error:
             results.append(CleanupResult(record, '跳过', str(error)))

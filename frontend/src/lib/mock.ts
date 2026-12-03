@@ -1,12 +1,14 @@
-import type { Action, Boot, Dependency, DesktopState, FileRow, FileState, Key, Preview, Receipt, Residues, Root, Transport, VaultPreview, Workspace } from './contracts'
+import type { Action, Boot, Dependency, DesktopState, FileRow, FileState, Key, LongTraceSession, Preview, Receipt, Residues, Root, Transport, VaultPreview, Workspace } from './contracts'
 
 const sample: FileRow = {id:'demo-log', name:'sample.log', path:'/home/demo/Downloads/sample.log', bytes:16384, risk:'low', reason:'演示日志', readonly:false, group:'logs'}
 const key: Key = [4242, 1700000000]
 const emptyFile = (): FileState => ({generation:0, busy:false, roots:[], status:'等待扫描', errors:[], duplicates:{busy:false, job:0, complete:false}})
 
 export function createMock(): Transport {
-  const boot: Boot = {theme:'dark', model:'deepseek-chat', models:['deepseek-chat','deepseek-reasoner'], has_key:false, settings_error:'', platform:'Linux', home:'/home/demo', app_sources:['桌面应用','Snap应用','Flatpak应用','便携候选']}
+  const boot: Boot = {theme:'light', model:'deepseek-chat', models:['deepseek-chat','deepseek-reasoner'], has_key:false, settings_error:'', platform:'Linux', home:'/home/demo', app_sources:['桌面应用','Snap应用','Flatpak应用','便携候选']}
   const state: DesktopState = {
+    long_trace:{sessions:[]},
+    python_environments:{job_id:'',generation:0,busy:false,phase:'idle',files_seen:0,skipped:0,total:0,errors:[]},
     files:{workspaces:{cleanup:emptyFile(), large:emptyFile(), duplicates:emptyFile(), matrix:emptyFile()}},
     memory:{selected:null, total:8*1024**3, available:4*1024**3, percent:50, process_count:1},
     apps:{busy:false, generation:0, stage:'等待扫描'},
@@ -39,16 +41,68 @@ export function createMock(): Transport {
     }
     switch (action) {
       case 'bootstrap': return boot
-      case 'state': return state
+      case 'python_env_start':
+        state.python_environments = {...state.python_environments,job_id:'mock-environment',
+          generation:state.python_environments.generation+1,phase:'done'}
+        return state.python_environments
+      case 'python_env_cancel': return state.python_environments
+      case 'python_env_rows': return {total:0,rows:[]}
+      case 'python_env_preview': case 'python_env_recycle': throw new Error('浏览器示例没有可回收的 Python 环境')
+      case 'state': {
+        for (const active of state.long_trace.sessions) {
+          if (active.status!=='running') continue
+          const elapsed = Math.floor(Date.now()/1000-(active.started_at??0))
+          if (elapsed<1 || elapsed<=(active.samples.at(-1)?.elapsed_seconds??0)) continue
+          active.read_count+=14+(elapsed%5)*3
+          active.write_count+=7+(elapsed%4)
+          active.read_bytes=active.read_count*4096
+          active.write_bytes=active.write_count*4096
+          active.bytes_written=(active.read_count+active.write_count)*48
+          active.samples=[...active.samples,{elapsed_seconds:elapsed,read_count:active.read_count,
+            write_count:active.write_count,read_bytes:active.read_bytes,write_bytes:active.write_bytes}].slice(-180)
+        }
+        return state
+      }
+      case 'long_trace_devices': return [{path:'/dev/sda',label:'演示磁盘 · 128 GiB',suggested:true}]
+      case 'long_trace_start': {
+        if (state.long_trace.sessions.some((item)=>item.status==='running')) throw new Error('已有采集正在运行')
+        const id='capture-'+ ++serial
+        const session: LongTraceSession = {
+          id,pid:typeof data.pid==='number'?data.pid:null,created:typeof data.created==='number'?data.created:null,
+          devices:data.devices as string[],directory:String(data.directory)+'/'+id,raw_path:String(data.directory)+'/'+id+'/capture.blktrace',options:data.options as LongTraceSession['options'],
+          status:'running',started_at:Date.now()/1000,ended_at:null,reason:null,bytes_written:0,
+          read_count:0,write_count:0,read_bytes:0,write_bytes:0,dropped:0,free_bytes:18*1024**3,
+          target_alive:typeof data.pid==='number'?true:null,samples:[],error:null,
+          export:{status:'idle',processed_bytes:0,total_bytes:0,rows:0,path:'',paths:[],error:null},
+        }
+        state.long_trace.sessions.unshift(session)
+        return state.long_trace
+      }
+      case 'long_trace_stop': case 'long_trace_convert': case 'long_trace_open': {
+        const session = state.long_trace.sessions.find((value)=>value.id===data.id)
+        if (!session) throw new Error('采集会话不存在')
+        if (action==='long_trace_stop') Object.assign(session,{status:'stopped',ended_at:Date.now()/1000,reason:'manual'})
+        if (action==='long_trace_convert') {
+          const path=session.directory+'/sda.trace'
+          session.export={status:'done',processed_bytes:session.bytes_written,total_bytes:session.bytes_written,
+            rows:session.read_count+session.write_count,path,paths:[path],error:null}
+        }
+        if (action==='long_trace_open') return {path:session.directory}
+        return session
+      }
       case 'scan':
         file.roots = data.roots as string[]
         file.generation++
         file.status = '扫描完成'
+        file.progress={done:1,total:1,stage:'完成',skipped:0}
+        file.metrics={files:1,bytes:sample.bytes,completed:true,targets:file.roots.length}
         rows[workspace] = [sample]
         delete previews[workspace]
         return file
-      case 'file_groups': return results.length ? [{id:'logs',name:'日志',count:1,bytes:sample.bytes,risk:'low',reason:sample.reason,keep_one:false}] : []
-      case 'file_rows': return pagination(results.filter((row) => row.path.includes(String(data.query ?? ''))))
+      case 'file_groups': return results.length && (!data.category || data.category==='cleanable') ? [{id:'logs',name:'日志',count:1,bytes:sample.bytes,risk:'low',reason:sample.reason,category:'cleanable',recommended:true,keep_one:false}] : []
+      case 'file_rows': return pagination(results.filter((row) => row.path.includes(String(data.query ?? ''))
+        && (!data.risk || data.risk===row.risk) && (!data.category || data.category==='cleanable')
+        && (!data.group || data.group===row.group) && row.bytes>=Number(data.minimum??0)))
       case 'matrix': return {relative:'',parent:'',path:'Downloads',nodes:results.map((row) => ({...row,directory:false,relative:''}))}
       case 'duplicates': file.duplicates = {job:file.duplicates.job+1,complete:true,busy:false}; return file
       case 'cleanup_preview': {
@@ -70,6 +124,7 @@ export function createMock(): Transport {
         return report
       }
       case 'reports': return reports[workspace] ?? []
+      case 'process_icons': return {icons:{},pending:false}
       case 'process_rows': return pagination([{id:'demo',key,depth:0,name:'cleandist-demo',rss:33554432}])
       case 'process_select':
         state.memory.selected = {key,name:'cleandist-demo',rss:33554432,trace:{active:false,events:[]},
@@ -169,13 +224,14 @@ export function createMock(): Transport {
         return {message:'已模拟移入应用回收站'}
       }
       case 'vault_restore': case 'vault_purge': {
+        if (action==='vault_purge' && data.confirmation!=='删除') throw new Error('请输入「删除」以确认')
         if (!data.confirmed) throw new Error('请先确认')
         const ids=action==='vault_restore'?[data.id]:data.ids as string[]
         state.directories.vault.forEach((item)=>{if(ids.includes(item.id))item.status=action==='vault_restore'?'restored':'purged'})
         return null
       }
       case 'settings_save':
-        Object.assign(boot,{theme:data.theme,model:data.model,has_key:boot.has_key || Boolean(data.key)})
+        Object.assign(boot,{theme:data.theme??boot.theme,model:data.model??boot.model,has_key:boot.has_key || Boolean(data.key)})
         return boot
       case 'settings_clear_key': boot.has_key = false; return boot
       case 'ai': state.ai = {busy:false,request:++serial,target:'浏览器演示',text:'这是基于演示元数据的本地模拟结果。'}; return state.ai

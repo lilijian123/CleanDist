@@ -2,6 +2,7 @@
 import configparser
 import os
 from pathlib import Path
+from xml.etree import ElementTree
 
 import psutil
 
@@ -102,13 +103,24 @@ def load_process_icons(keys, cancel):
                 if executable.is_absolute():
                     if by_executable is None:
                         by_executable = {}
-                        for app in scan_apps(cancel=cancel).apps:
+                        for app in scan_apps(cancel=cancel, include_metadata=False).apps:
                             if app.path and app.icon_path and app.source != 'Flatpak应用':
                                 by_executable.setdefault(os.path.realpath(app.path), app.icon_path)
                     icon = by_executable.get(os.path.realpath(executable))
                     if icon:
                         if icon not in images:
-                            images[icon] = read_icon(icon, cancel=cancel)
+                            try:
+                                path = resolve_icon(desktop_entry(icon).get('Icon', ''), cancel)
+                                if path and path.suffix.lower() == '.svg':
+                                    # The WebView displays this in an image element, including in headless mode.
+                                    with path.open('rb') as stream:
+                                        svg = stream.read(65537)
+                                    root = ElementTree.fromstring(svg) if len(svg) <= 65536 else None
+                                    images[icon] = ('image/svg+xml', svg) if root is not None and root.tag == '{http://www.w3.org/2000/svg}svg' else b''
+                                else:
+                                    images[icon] = read_icon(path, cancel=cancel)
+                            except (OSError, ValueError, configparser.Error, ElementTree.ParseError):
+                                images[icon] = b''
                         data = images[icon]
                     if process_created(process) != key[1] or not process.is_running():
                         data = b''

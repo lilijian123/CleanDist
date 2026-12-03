@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "CleanDist",
+  "productName": "ReDesk",
   "version": "0.1.0",
   "identifier": "io.cleandist.desktop",
   "build": {
@@ -10,7 +10,7 @@
     "frontendDist": "../frontend/dist-tauri"
   },
   "app": {
-    "windows": [{ "label": "main", "title": "CleanDist", "width": 1360, "height": 900, "minWidth": 760, "minHeight": 580 }],
+    "windows": [{ "label": "main", "title": "ReDesk", "decorations": false, "width": 1360, "height": 900, "minWidth": 760, "minHeight": 580 }],
     "security": {
       "capabilities": ["default"],
       "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:"

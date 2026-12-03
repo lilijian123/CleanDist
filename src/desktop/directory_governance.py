@@ -10,7 +10,8 @@ import threading
 import time
 
 from ..core.cleanup import classify_cleanup
-from ..core.files import scan_directory, stat_identity, validate_plain_path
+from ..core.files import scan_directory, stat_identity, validate_cleanup_path, validate_plain_path
+from ..core.linux_trash import move_trash_item, trash_destination, trash_info_path, write_trash_info
 from ..platforms import system
 
 _RESIDUE = object()  # Only the package service can supply this provenance.
@@ -23,6 +24,7 @@ class DirectoryService:
     def __init__(self, state_dir=None):
         data = (Path(os.environ.get('LOCALAPPDATA', Path.home() / 'AppData/Local')) if os.name == 'nt'
                 else Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share')))
+        self._data_home = Path(os.path.abspath(data))
         self._state_dir = Path(os.path.abspath(state_dir or data / 'CleanDist/governance'))
         self._state_dir.mkdir(parents=True, exist_ok=True)
         self._state_dir = validate_plain_path(self._state_dir).resolve()
@@ -86,6 +88,8 @@ class DirectoryService:
             try:
                 vault = Path(item['vault_path'])
                 if item['status'] == 'purging' and not os.path.lexists(vault):
+                    if item.get('freedesktop'):
+                        trash_info_path(vault).unlink(missing_ok=True)
                     item['status'] = 'purged'
                 elif item['status'] == 'moving' and vault.exists() and not os.path.lexists(item['original']):
                     manifest, _, _ = self._capture(vault)
@@ -99,6 +103,8 @@ class DirectoryService:
                 elif item['status'] == 'restoring' and not os.path.lexists(vault):
                     target = Path(item.get('destination', item['original']))
                     if target.exists() and stat_identity(target.lstat())[:2] == item['manifest']['.'][:2]:
+                        if item.get('freedesktop'):
+                            trash_info_path(vault).unlink(missing_ok=True)
                         item['status'] = 'restored'
                     else:
                         item['status'] = 'attention'
@@ -119,7 +125,7 @@ class DirectoryService:
     def add(self, path, limit_bytes):
         if not isinstance(path, str) or not path.strip() or type(limit_bytes) is not int or limit_bytes < 1:
             raise ValueError('请选择目录，并设置大于零的字节阈值')
-        root = validate_plain_path(path).resolve()
+        root = validate_cleanup_path(path)
         if not root.is_dir() or root == Path(root.anchor):
             raise ValueError('请选择独立目录，不能监测整个文件系统根目录')
         if os.name != 'nt' and any(_inside(root, Path(value)) for value in ('/proc', '/sys', '/dev', '/run')):
@@ -198,7 +204,8 @@ class DirectoryService:
                             continue
                         self._pending.pop(id, None)
                         item['busy'] = True
-                    snapshot = scan_directory(path, cancel=self._stop, backend='python')
+                    excluded = (self._data_home / 'Trash',) if system.NAME == 'Linux' else ()
+                    snapshot = scan_directory(path, cancel=self._stop, backend='python', exclude_paths=excluded)
                     analysis = classify_cleanup(snapshot, cancel=self._stop)
                     with self._lock:
                         if id not in self._roots or self._stop.is_set():
@@ -288,7 +295,7 @@ class DirectoryService:
         if source not in ('quota', 'portable', _RESIDUE) or not isinstance(paths, list) or not paths or any(not isinstance(path, str) for path in paths):
             raise ValueError('请选择需要回收的路径')
         with self._lock:
-            chosen = [validate_plain_path(path).resolve() for path in paths]
+            chosen = [validate_cleanup_path(path) for path in paths]
             if len(set(chosen)) != len(chosen) or any(a != b and _inside(a, b) for a in chosen for b in chosen):
                 raise ValueError('回收清单不能重复或相互包含')
             entries, notes = [], []
@@ -306,8 +313,13 @@ class DirectoryService:
                 manifest, size, analysis = self._capture(path)
                 if any(item.risk == 'high' for item in analysis.items):
                     raise ValueError('高风险内容仅供查看，不支持回收')
-                vault = self._vault_directory(path, residue=source is _RESIDUE)
+                freedesktop = system.NAME == 'Linux'
+                if freedesktop:
+                    vault, top = trash_destination(path, self._data_home)
+                else:
+                    vault, top = self._vault_directory(path, residue=source is _RESIDUE), None
                 entries.append(dict(original=str(path), bytes=size, manifest=manifest, vault_root=str(vault),
+                                    trash_top=str(top) if top else None, freedesktop=freedesktop,
                                     source='residue' if source is _RESIDUE else source))
                 notes.extend(dict(name=item.name, risk=item.risk, reason=item.reason) for item in analysis.items)
             token = secrets.token_urlsafe(24)
@@ -335,23 +347,32 @@ class DirectoryService:
             if not entries:
                 raise ValueError('回收预览已失效，请重新预览')
             for item in entries:
-                if self._capture(Path(item['original']))[0] != item['manifest']:
+                if self._capture(validate_cleanup_path(item['original']))[0] != item['manifest']:
                     raise ValueError('文件已变化，请重新预览')
             results = []
             for entry in entries:
                 id = secrets.token_hex(16)
                 target = Path(entry['vault_root']) / id
                 validate_plain_path(target.parent)
-                item = {key: value for key, value in entry.items() if key != 'vault_root'}
+                item = {key: value for key, value in entry.items() if key not in ('vault_root', 'trash_top')}
                 item.update(id=id, vault_path=str(target), timestamp=time.time(), status='moving')
                 self._vault[id] = item
                 self._save()
+                info = None
                 try:
-                    os.rename(item['original'], target)
+                    if item.get('freedesktop'):
+                        top = Path(entry['trash_top']) if entry['trash_top'] else None
+                        original = Path(item['original'])
+                        info = write_trash_info(target, original, top)
+                        move_trash_item(original, target, item['manifest']['.'])
+                    else:
+                        os.rename(item['original'], target)
                     item['manifest'] = self._capture(target)[0]
                     item['status'] = 'vaulted'
                     results.append(dict(id=id, path=item['original'], bytes=item['bytes'], status='vaulted'))
                 except (OSError, ValueError) as error:
+                    if info is not None and not target.exists():
+                        info.unlink(missing_ok=True)
                     item.update(status='attention' if target.exists() else 'failed', error=str(error))
                     results.append(dict(id=id, path=item['original'], status=item['status'], error=str(error)))
                 self._save()
@@ -368,6 +389,10 @@ class DirectoryService:
         if item is None or item['status'] != 'vaulted':
             raise ValueError('请选择仍在应用回收站中的记录')
         path = Path(item['vault_path'])
+        if item.get('freedesktop'):
+            info = validate_plain_path(trash_info_path(path)).lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError('回收站元数据已变化')
         if path.name != id or self._capture(path)[0] != item['manifest']:
             raise ValueError('回收项目身份或内容已变化，拒绝处理')
         return item, path
@@ -378,7 +403,7 @@ class DirectoryService:
                 raise ValueError('需要明确确认恢复位置')
             item, path = self._item(id)
             target = Path(os.path.abspath(destination or item['original']))
-            validate_plain_path(target.parent)
+            validate_cleanup_path(target.parent)
             if os.path.lexists(target):
                 raise ValueError('恢复目标已存在，请选择其他完整路径；不会覆盖')
             if _inside(target, path.parent) or target.parent.stat().st_dev != path.stat().st_dev:
@@ -386,11 +411,16 @@ class DirectoryService:
             item.update(status='restoring', destination=str(target))
             self._save()
             try:
-                os.rename(path, target)
-            except OSError:
+                if item.get('freedesktop'):
+                    move_trash_item(path, target, item['manifest']['.'])
+                else:
+                    os.rename(path, target)
+            except (OSError, ValueError):
                 item['status'] = 'vaulted'
                 self._save()
                 raise
+            if item.get('freedesktop'):
+                trash_info_path(path).unlink(missing_ok=True)
             item['status'] = 'restored'
             self._save()
             self.notify(str(target), source='restore')
@@ -410,6 +440,8 @@ class DirectoryService:
                 self._save()
                 try:
                     shutil.rmtree(path) if path.is_dir() else path.unlink()
+                    if item.get('freedesktop'):
+                        trash_info_path(path).unlink(missing_ok=True)
                 except OSError:
                     item['status'] = 'attention'
                     self._save()

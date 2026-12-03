@@ -1,6 +1,10 @@
 """本地网页唯一业务入口；只公开白名单动作，不公开内部服务或凭据。"""
+import json
 from pathlib import Path
+import subprocess
 import threading
+
+import psutil
 
 from ..platforms import system
 from ..demo.workload import create_demo_directory, launch_demo
@@ -11,12 +15,17 @@ from .resources import AppService, ProcessService
 from .process_control import ProcessControl
 from .directory_governance import DirectoryService
 from .dependencies import DependencyService
+from .python_environments import PythonEnvironmentService
 
 
 class DesktopApi:
     def __init__(self, settings=None, files=None, processes=None, apps=None,
-                 control=None, directories=None, dependencies=None):
+                 control=None, directories=None, dependencies=None, settings_dir=None):
         self._settings = settings or DesktopSettings()
+        self._long_trace = None
+        if system.NAME == 'Linux':
+            from ..platforms.linux.long_trace import LongTraceService
+            self._long_trace = LongTraceService(settings_dir)
         self._files = files or FileService(purpose='cleanup')
         self._file_workspaces = {'cleanup': self._files,
                                  **{tool: FileService(purpose=tool) for tool in ('large', 'duplicates', 'matrix')}}
@@ -28,6 +37,7 @@ class DesktopApi:
             recycle_residue=self._directories.recycle_residue)
         self._processes.set_trace_listener(self._directories.notify)
         self._ai = AiService()
+        self._python_environments = PythonEnvironmentService()
         self._closed = False
         self._demo_process, self._demo_root = None, None
         self._lock = threading.RLock()
@@ -39,7 +49,7 @@ class DesktopApi:
                 raise ValueError('无效的请求')
             payload = payload or {}
             return {'ok': True, 'data': self._dispatch(action, payload)}
-        except (ValueError, OSError, TypeError, KeyError, RuntimeError) as error:
+        except (ValueError, OSError, TypeError, KeyError, RuntimeError, psutil.Error) as error:
             message = str(error) or '操作未完成'
             key, _ = self._settings.credentials()
             if key: message = message.replace(key, '[已隐藏]')
@@ -60,6 +70,8 @@ class DesktopApi:
                                                               if state.get('operation', {}).get('busy')), {}),
                     'control': self._control.state(), 'directories': self._directories.state(),
                     'dependencies': self._dependencies.state(),
+                    'python_environments': self._python_environments.state(),
+                    'long_trace': self._long_trace.state() if self._long_trace else {'sessions': []},
                     'demo': {'running': bool(self._demo_process and self._demo_process.poll() is None),
                              'path': str(self._demo_root) if self._demo_root else ''}}
         if action == 'process_select':
@@ -95,7 +107,7 @@ class DesktopApi:
             'directory_add': self._directories.add, 'directory_remove': self._directories.remove,
             'directory_rows': self._directories.rows, 'vault_preview': self._directories.preview,
             'vault_recycle': self._directories.recycle, 'vault_restore': self._directories.restore,
-            'vault_purge': self._directories.purge,
+            'vault_purge': self._vault_purge,
             'deps_scan': self._dependencies.scan, 'deps_rows': self._dependencies.rows,
             'deps_details': self._dependencies.details, 'deps_preview': self._dependencies.preview,
             'deps_uninstall': self._dependencies.uninstall,
@@ -104,8 +116,23 @@ class DesktopApi:
             'portable_register': self._dependencies.portable_register,
             'portable_keep': self._dependencies.portable_keep,
             'portable_preview': self._dependencies.portable_preview,
+            'python_env_start': self._python_environments.start,
+            'python_env_cancel': self._python_environments.cancel,
+            'python_env_rows': self._python_environments.rows,
+            'python_env_preview': self._python_environments.preview,
+            'python_env_recycle': self._python_environments.recycle,
         }
         if action in routes: return routes[action](**data)
+        if action.startswith('long_trace_'):
+            if self._long_trace is None:
+                raise ValueError('长时块采集仅支持 Linux')
+            operations = {'long_trace_start': self._long_trace.start,
+                          'long_trace_stop': self._long_trace.stop,
+                          'long_trace_convert': self._long_trace.convert,
+                          'long_trace_devices': self._long_trace_devices,
+                          'long_trace_open': self._long_trace_open}
+            if action in operations:
+                return operations[action](**data)
         if action == 'block_trace':
             return self._processes.block_trace(**data)
         if action == 'ai':
@@ -126,6 +153,59 @@ class DesktopApi:
         if action == 'demo': return self._demo(bool(data.get('enabled', True)))
         raise ValueError('不支持的操作')
 
+    def _vault_purge(self, ids, confirmed, confirmation=''):
+        if confirmation != '删除':
+            raise ValueError('请输入「删除」以确认')
+        return self._directories.purge(ids, confirmed=confirmed)
+
+    @staticmethod
+    def _long_trace_devices(key=None):
+        from ..core.processes import matching_process
+        from ..platforms.linux.block_trace import _disk_node
+        suggested = set()
+        if key is not None:
+            process = matching_process(key)
+            root = Path('/proc', str(process.pid), 'root')
+            try:
+                open_files = process.open_files()
+            except psutil.AccessDenied:
+                open_files = []
+            for item in open_files:
+                try:
+                    suggested.add(str(_disk_node(root / item.path.lstrip('/'))))
+                except (OSError, ValueError):
+                    continue
+        try:
+            result = subprocess.check_output(
+                ['/usr/bin/lsblk', '--json', '--paths', '--nodeps', '--output', 'NAME,SIZE,MODEL'],
+                text=True, timeout=5, stderr=subprocess.DEVNULL)
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            raise ValueError('无法读取可用块设备') from error
+        return [
+            {'path': item['name'], 'label': ' · '.join(
+                value.strip() for value in (item.get('model'), item.get('size')) if value) or item['name'],
+             'suggested': item['name'] in suggested}
+            for item in json.loads(result)['blockdevices'] if Path(item['name']).is_block_device()
+        ]
+
+    def _long_trace_open(self, id, kind):
+        if kind not in ('raw', 'mqsim'):
+            raise ValueError('未知的导出类型')
+        session = next((item for item in self._long_trace.state()['sessions'] if item['id'] == id), None)
+        if not session:
+            raise ValueError('采集会话不存在')
+        location = session['directory'] if kind == 'raw' else session['export'].get('path')
+        if not location or not Path(location).exists():
+            raise ValueError('输出尚未生成')
+        path = Path(location)
+        folder = path if kind == 'raw' or path.is_dir() else path.parent
+        try:
+            subprocess.Popen(['/usr/bin/xdg-open', str(folder)], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except FileNotFoundError as error:
+            raise ValueError('系统缺少 xdg-open，无法打开输出目录') from error
+        return {'path': str(folder)}
+
     def _demo(self, enabled):
         with self._lock:
             if self._demo_process and self._demo_process.poll() is None:
@@ -144,6 +224,9 @@ class DesktopApi:
         self._processes.shutdown()
         self._dependencies.shutdown()
         self._directories.shutdown()
+        self._python_environments.shutdown()
+        if self._long_trace:
+            self._long_trace.shutdown()
         for service in self._file_workspaces.values():
             service.shutdown()
         self._apps.shutdown()

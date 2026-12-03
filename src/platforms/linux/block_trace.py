@@ -1,15 +1,17 @@
-"""Process-tree, ext4 file and whole-device block requests for MQSim replay."""
+"""Process-tree, PID, ext4 file and whole-device block requests for MQSim replay."""
 from bisect import bisect_left
 from collections import Counter
 from glob import glob
 import os
 from pathlib import Path
+from select import select
 import re
 import signal
 from stat import S_ISREG
 import subprocess
 import tempfile
 import threading
+import time
 
 import psutil
 
@@ -23,6 +25,12 @@ _EVENT = re.compile(
 )
 _DURATION = 30
 _MAX_BYTES = 8 * 1024 * 1024
+_DEVICE_MAX_BYTES = 128 * 1024 * 1024
+_BLKPARSE_FORMAT = r'ROW %T.%9t %p %D %a %d %S %n\n'
+_DEVICE_ROW = re.compile(
+    r'^ROW\s+(\d+)\.(\d{9})\s+(\d+)\s+(\d+),\s*(\d+)\s+'
+    r'(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s*$'
+)
 _EXTENT = re.compile(r'^\s*\d+:\s*\d+\s*\.\.\s*\d+:\s*(\d+)\s*\.\.\s*(\d+):', re.MULTILINE)
 
 
@@ -38,6 +46,53 @@ def parse_trace(source, pid=None):
             rows.append((int(seconds) * 10**9 + int(fraction.ljust(9, '0')),
                          int(tid), f'{major}:{minor}', int(sector), int(count), kind))
     return sorted(rows, key=lambda row: row[0])
+
+
+def parse_blktrace(lines, tids=None):
+    rows = []
+    stats_found = False
+    skipped = False
+    for line in lines:
+        if line.startswith('Skips:'):
+            stats = re.match(r'^Skips:\s+(\d+) forward \((\d+) -', line)
+            stats_found |= stats is not None
+            skipped |= stats is None or any(map(int, stats.groups()))
+        if not line.startswith('ROW '):
+            continue
+        match = _DEVICE_ROW.fullmatch(line)
+        if not match:
+            raise ValueError('无法识别 blkparse 块请求格式')
+        seconds, fraction, tid, major, minor, action, flags, sector, count = match.groups()
+        tid = int(tid)
+        kind = flags.lstrip('F')[:1]
+        if action == 'D' and kind in ('R', 'W') and int(count) and (tids is None or tid in tids):
+            rows.append((int(seconds) * 10**9 + int(fraction), tid, f'{major}:{minor}',
+                         int(sector), int(count), kind))
+    return sorted(rows, key=lambda row: row[0]), not stats_found or skipped
+
+
+def _disk_node(path):
+    info = os.stat(path)
+    disk = Path('/sys/dev/block', f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}').resolve()
+    if not disk.is_dir():
+        raise ValueError('挂载点没有可追踪的本地块设备')
+    if (disk / 'partition').exists():
+        disk = disk.parent
+    node = Path('/dev') / disk.name
+    if not node.is_block_device():
+        raise ValueError(f'当前命名空间无法访问块设备 {node}')
+    return node
+
+
+def _thread_births(pid):
+    births = {}
+    for task in Path('/proc', str(pid), 'task').iterdir():
+        try:
+            fields = (task / 'stat').read_text().rsplit(')', 1)[1].split()
+            births[int(task.name)] = int(fields[19])
+        except FileNotFoundError:
+            continue
+    return births
 
 
 def file_layout(path):
@@ -83,11 +138,12 @@ def file_requests(rows, device, extents):
     return selected
 
 
-def mqsim_text(rows, device):
+def mqsim_text(rows, device, origin=None):
     selected = [row for row in rows if row[2] == device]
     if not selected:
         raise ValueError('该设备没有可导出的读写请求')
-    origin = selected[0][0]
+    if origin is None:
+        origin = selected[0][0]
     return ''.join(f'{stamp-origin} 0 {sector} {count} {int(kind == "R")}\n'
                    for stamp, _, _, sector, count, kind in selected)
 
@@ -105,10 +161,14 @@ def _perf():
 
 
 class BlockTrace:
-    def __init__(self, key, path=None, whole_device=False):
+    def __init__(self, key, path=None, whole_device=False, pid_devices=False, device_paths=()):
         self.key = key
         self.path = path
         self.whole_device = whole_device
+        self.pid_devices = pid_devices
+        self.device_paths = device_paths
+        self.capture_devices = []
+        self.attributed_threads = 0
         self.dropped = None
         self.status = '正在启动采集…'
         self.rows = []
@@ -135,14 +195,15 @@ class BlockTrace:
         return {'active': active, 'stopping': active and self._stop.is_set(),
                 'status': self.status, 'count': len(rows), 'partial': self.partial, 'path': self.path,
                 'whole_device': self.whole_device, 'dropped': self.dropped, 'reads': self.reads, 'writes': len(rows) - self.reads,
-                'devices': self.devices,
+                'devices': self.devices, 'capture_devices': self.capture_devices,
+                'attributed_threads': self.attributed_threads,
                 'events': [(stamp - origin, tid, device, str(sector), count, kind)
                            for stamp, tid, device, sector, count, kind in rows[-100:]]}
 
     def _run(self):
         try:
             if os.geteuid() != 0:
-                self.status = '等待 sudo 授权，请查看启动 CleanDist 的终端'
+                self.status = '等待 sudo 授权，请查看启动 ReDesk 的终端'
                 with subprocess.Popen(['/usr/bin/sudo', '-v']) as authorization:
                     while authorization.poll() is None and not self._stop.wait(.1):
                         pass
@@ -152,8 +213,8 @@ class BlockTrace:
                         self.status = '已取消采集'
                         return
                     if authorization.returncode:
-                        raise ValueError('sudo 授权未完成，请从 Ubuntu 终端启动 CleanDist 后重试。')
-            if self.path:
+                        raise ValueError('sudo 授权未完成，请从 Ubuntu 终端启动 ReDesk 后重试。')
+            if self.path or self.pid_devices:
                 self._device_capture()
                 return
             perf = _perf()
@@ -212,57 +273,105 @@ class BlockTrace:
             self.reads = sum(row[5] == 'R' for row in self.rows)
             self.devices = dict(Counter(row[2] for row in self.rows))
 
+
     def _device_capture(self):
-        layout = None if self.whole_device else file_layout(self.path)
-        info = os.stat(self.path)
-        disk = Path('/sys/dev/block', f'{os.major(info.st_dev)}:{os.minor(info.st_dev)}').resolve()
-        if not disk.is_dir():
-            raise ValueError('所选文件的挂载点没有可追踪的本地块设备')
-        if (disk / 'partition').exists():
-            disk = disk.parent
-        node = Path('/dev') / disk.name
-        if not node.is_block_device():
-            raise ValueError(f'当前命名空间无法访问块设备 {node}')
-        cmd = ['/bin/bash', str(Path(__file__).with_name('device_capture.sh')), str(node), str(_DURATION)]
+        files = self.device_paths
+        layout = None
+        if self.pid_devices:
+            target = matching_process(self.key)
+            if not files:
+                root = Path('/proc', str(target.pid), 'root')
+                files = tuple(root / entry.path.lstrip('/') for entry in target.open_files())
+        else:
+            files = (self.path,)
+            if not self.whole_device:
+                layout = file_layout(self.path)
+
+        nodes = set()
+        for path in files:
+            try:
+                nodes.add(_disk_node(path))
+            except (OSError, ValueError):
+                if not self.pid_devices or self.device_paths:
+                    raise
+        if not nodes:
+            raise ValueError('没有发现可追踪的块设备，请添加目标设备上的文件')
+        self.capture_devices = sorted(map(str, nodes))
+        births = _thread_births(target.pid) if self.pid_devices else None
+        trace = ['/usr/sbin/blktrace', '-a', 'issue', '-o', '-', '-w', str(_DURATION)]
+        for node in self.capture_devices:
+            trace.extend(('-d', node))
         if os.geteuid() != 0:
-            cmd[:0] = ['/usr/bin/sudo', '-n', '--']
-        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
-            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=output, stderr=errors) as child:
-                self.status = f'正在启动 {node} 的 blktrace 采集…'
-                while child.poll() is None and not self._stop.wait(.02):
-                    if os.pread(output.fileno(), 6, 0) == b'READY\n':
-                        self.status = f'blktrace 正在采集 {node}，最多 {_DURATION} 秒'
-                if child.poll() is None:
-                    child.communicate(input=b'\n', timeout=_DURATION + 15)
-                errors.seek(0)
-                log = errors.read().decode(errors='replace')
-                if child.returncode:
-                    raise ValueError(log[-700:].strip() or 'blktrace 或 blkparse 执行失败')
-            output.seek(0)
-            rows = []
-            skips = None
-            for raw in output:
-                line = raw.decode(errors='replace')
-                if line.startswith('ROW '):
-                    _, stamp, tid, dev, action, flags, sector, count = line.split()
-                    kind = flags.lstrip('F')[:1]
-                    if action == 'D' and kind in ('R', 'W') and int(count):
-                        rows.append((int(stamp.replace('.', '')), int(tid), dev.replace(',', ':'),
-                                     int(sector), int(count), kind))
-                elif line.startswith('Skips:'):
-                    skips = re.search(r'^Skips:\s+(\d+) forward \((\d+) -', line)
-        total = re.search(r'Total:\s+\d+ events \(dropped (\d+)\)', log)
-        self.dropped = int(total[1]) if total else None
-        size_limit = 'CAPTURE_SIZE_LIMIT' in log
-        self.partial = (size_limit or self.dropped != 0 or skips is None
-                        or int(skips[1]) > 0 or int(skips[2]) > 0)
+            # Privilege is granted only to the installed collector, with fixed options.
+            trace[:0] = ['/usr/bin/sudo', '-n', '--']
+        environment = {**os.environ, 'LC_ALL': 'C'}
+        size_limit = False
+        with tempfile.TemporaryFile(dir='/dev/shm') as data, tempfile.TemporaryFile(dir='/dev/shm') as errors:
+            with subprocess.Popen(trace, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=errors, env=environment) as child:
+                self.status = f'正在启动 {len(nodes)} 台设备的 blktrace 采集…'
+                stopped = None
+                deadline = time.monotonic() + _DURATION + 10
+                while True:
+                    now = time.monotonic()
+                    if stopped is None and (self._stop.is_set() or size_limit or now > deadline):
+                        child.send_signal(signal.SIGINT)
+                        stopped = now
+                    if stopped is not None and now - stopped > 5:
+                        child.kill()
+                        raise ValueError('块设备采集未能正常停止')
+                    if not select([child.stdout], [], [], .1)[0]:
+                        continue
+                    chunk = os.read(child.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if data.tell() == 0 and stopped is None:
+                        self.status = f'blktrace 正在采集 {len(nodes)} 台设备，最多 {_DURATION} 秒'
+                    remaining = _DEVICE_MAX_BYTES - data.tell()
+                    data.write(chunk[:remaining])
+                    size_limit |= len(chunk) > remaining
+                result = child.wait(timeout=5)
+            errors.seek(0)
+            log = errors.read(8192).decode('utf-8', 'replace')
+            lost = re.search(r'You have (\d+) .*dropped events', log)
+            self.dropped = int(lost[1]) if lost else 0
+            if size_limit:
+                self.partial = True
+                self.status = '原始采集达到 128 MiB 容量限制，无法导出'
+                return
+            if result:
+                if self._stop.is_set():
+                    self.partial = data.tell() > 0
+                    self.status = '已取消采集'
+                    return
+                raise ValueError(log.strip()[-700:] or 'blktrace 执行失败')
+
+            tids = None
+            if births is not None:
+                matching_process(self.key)
+                end_births = _thread_births(target.pid)
+                tids = {tid for tid, birth in births.items() if end_births.get(tid) == birth}
+                self.attributed_threads = len(tids)
+            data.seek(0)
+            if not data.read(1):
+                self.partial = self.dropped > 0
+                self.status = '采集已丢失事件，无法导出' if self.partial else '本次未观测到磁盘读写'
+                return
+            data.seek(0)
+            decoded = subprocess.run(['/usr/bin/blkparse', '-i', '-', '-f', _BLKPARSE_FORMAT],
+                                     stdin=data, capture_output=True, text=True, errors='replace',
+                                     timeout=15, env=environment)
+            if decoded.returncode:
+                raise ValueError(decoded.stderr.strip() or 'blkparse 记录无法解码')
+            rows, skipped = parse_blktrace(decoded.stdout.splitlines(), tids)
+
+        self.partial = self.dropped > 0 or skipped or bool(re.search(r'\b(?:read|write|poll) failed', log))
         if layout:
             if file_layout(self.path) != layout:
                 raise ValueError('采集期间文件或扇区映射发生变化，请重新采集')
             major, minor = layout[1]
             rows = file_requests(rows, f'{major}:{minor}', layout[2])
-        self.rows = sorted(rows, key=lambda row: row[0])
-        self.status = '采集完成' if rows else '本次未观测到磁盘读写'
+        self.rows = rows
+        self.status = '采集完成' if rows else '本次未观测到符合范围的块读写'
         if self.partial:
-            self.status = ('原始采集达到 128 MiB 容量限制，无法导出' if size_limit
-                           else '采集不完整或缺少丢失统计，无法导出')
+            self.status = '采集不完整或缺少序列统计，无法导出'

@@ -13,18 +13,18 @@ class DesktopSettings:
         self._root = Path(root) if root is not None else ai.SECRET_ROOT
         self._path = self._root / '.desktop-settings.json'
         self._lock = threading.RLock()
-        self._theme, self._model, self._key, self._error = 'dark', ai.MODELS[0], '', ''
+        self._theme, self._model, self._key, self._error = 'light', ai.MODELS[0], '', ''
         try:
             if self._path.exists():
                 values = json.loads(self._path.read_text(encoding='utf-8'))
                 if not isinstance(values, dict): raise ValueError('无效的本地配置')
-                self._theme = values.get('theme', 'dark')
+                self._theme = values.get('theme', 'light')
                 self._model = values.get('model', ai.MODELS[0])
             else:
                 # 延续旧版主题/模型偏好；这一步不创建Qt界面。
                 from PySide6.QtCore import QSettings
                 old = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, 'ResourceObserver', 'settings')
-                self._theme = old.value('theme', 'dark')
+                self._theme = old.value('theme', 'light')
                 self._model = old.value('ai/model', ai.MODELS[0])
         except (OSError, ValueError):
             self._error = '本地配置未能读取，请检查配置文件或重新保存。'

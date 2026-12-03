@@ -56,6 +56,71 @@ def apt_manifest(run, rows, notes):
     return entries
 
 
+def apt_registered_files(run, rows, mode):
+    """List package-managed paths without treating the list as a removal guarantee."""
+    entries, notes = [], []
+    for row in rows:
+        package = row['name']
+        try:
+            conffiles = run(['/usr/bin/dpkg-query', '-W', '-f=${Conffiles}', '--', package])
+            configs = {match[1] for line in conffiles.splitlines()
+                       if (match := re.fullmatch(r' (/.+) [0-9a-f]{32}(?: obsolete)?', line))}
+            files = set() if row.get('config_only') else set(
+                run(['/usr/bin/dpkg-query', '-L', '--', package]).splitlines())
+            paths = (files | configs) if mode == 'purge' else files - configs
+            for path in sorted(paths):
+                parsed = Path(path)
+                if parsed.is_absolute() and parsed != Path('/') and '..' not in parsed.parts:
+                    entries.append(dict(package=package, path=path,
+                                        kind='conffile' if path in configs else 'registered'))
+        except OSError as error:
+            notes.append(f'{package} 的登记文件清单不可用：{error}')
+    return entries, notes
+
+
+def linux_residue_hints(rows, notes=None):
+    """Same-name XDG and system paths are review hints, never a recycle allowlist."""
+    home = Path.home()
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
+    data = Path(os.environ.get('XDG_DATA_HOME') or home / '.local/share')
+    result = {}
+    for row in rows:
+        package = row['name']
+        name = package.split(':', 1)[0]
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9.+_-]*', name):
+            continue
+        if row['source'] == 'Flatpak':
+            paths = (home / '.var/app' / name, data / 'applications' / (name + '.desktop'))
+        elif row['source'] == 'Snap':
+            paths = (home / 'snap' / name, Path('/var/snap') / name)
+        else:
+            paths = (config / name, data / name, Path('/etc') / name,
+                     Path('/usr/share/applications') / (name + '.desktop'),
+                     data / 'applications' / (name + '.desktop'))
+        for path in paths:
+            if not path.is_absolute():
+                continue
+            try:
+                validate_plain_path(path).lstat()
+            except (ValueError, FileNotFoundError):
+                continue
+            except OSError as error:
+                if notes is not None:
+                    notes.append(f'{path} 无法核验：{error}')
+                continue
+            result.setdefault(str(path), dict(path=str(path), owner=package,
+                                               evidence='同名位置，文件归属须人工核对'))
+    return list(result.values())
+
+
+def flatpak_user_directory(row):
+    root = Path.home() / '.var/app' / row['name']
+    info = validate_plain_path(root).lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or os.path.ismount(root)):
+        raise ValueError('Flatpak 用户目录无法确认归属')
+    return root, (info.st_dev, info.st_ino)
+
+
 def cache_files(root, fields, notes):
     validate_plain_path(root)
     errors = []

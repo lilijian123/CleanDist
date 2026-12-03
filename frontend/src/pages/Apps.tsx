@@ -47,6 +47,13 @@ function ResiduePanel({residues, update}: {residues:Residues;update:(value:Resid
       <label className="row"><input type="checkbox" checked={chosen.includes(item.id)} onChange={()=>setChosen(chosen.includes(item.id)?chosen.filter((id)=>id!==item.id):[...chosen,item.id])}/>
         <span title={item.path} className="truncate max-w-[45vw]">{item.path}</span> {formatBytes(item.bytes)}</label>
       <span className="muted">{item.owner} {item.evidence}</span></div>}/>
+    {!!residues.review_only?.length && <details>
+      <summary>需人工核对的路径（{residues.review_only.length} 项）</summary>
+      <VirtualRows label="只读残留线索" rows={residues.review_only} height={220} render={(item)=><div>
+        <span title={item.path} className="truncate max-w-[45vw]">{item.path}</span><br/>
+        <span className="muted">{item.owner} · {item.evidence}</span>
+      </div>}/>
+    </details>}
     <button disabled={busy||!chosen.length} onClick={()=>setConfirm(true)}>预览残留回收</button>
     <p role="status">{message}</p>
     {confirm && <Confirm title="残留回收确认" confirm="确认回收残留" busy={busy} close={()=>setConfirm(false)} onConfirm={()=>void run(async()=>{
@@ -92,7 +99,7 @@ function DependencyPanel() {
   const [filter,setFilter] = useState('all')
   const [id,setId] = useState('')
   const [mode,setMode] = useState<'remove'|'purge'>('remove')
-  const [plan,setPlan] = useState<{kind:'apt';value:Plan;mode:'remove'|'purge'}|{kind:'portable';value:VaultPreview}|null>(null)
+  const [plan,setPlan] = useState<{kind:'manager';value:Plan;mode:'remove'|'purge'}|{kind:'portable';value:VaultPreview}|null>(null)
   const [form,setForm] = useState<'add'|'edit'|null>(null)
   const [residueUpdate,setResidueUpdate] = useState<Residues|null>(null)
   const [message,setMessage] = useState('')
@@ -117,7 +124,7 @@ function DependencyPanel() {
       <p role="status">{message||dependencies.stage}</p><ErrorNotice error={(!plan&&error)||rows.error||details.error||residues.error||dependencies.error}/>
       {dependencies.errors?.map((text,index)=><p className="warning" key={index}>{text}</p>)}
       <div className="columns">
-        <div><VirtualRows label="APT 与便携清单" rows={rows.data?.rows??[]} render={(item)=><button className="truncate text-left" aria-pressed={id===item.id} onClick={()=>select(item.id)}>
+        <div><VirtualRows label="已登记软件与便携清单" rows={rows.data?.rows??[]} render={(item)=><button className="truncate text-left" aria-pressed={id===item.id} onClick={()=>select(item.id)}>
           {item.name} · {item.source}{item.orphan?' · 孤儿候选':''}{item.config_only?' · 仅剩配置':''}</button>}/>
           <Pagination result={rows.data} page={page} change={setPage}/></div>
         <div>{row && <>
@@ -134,10 +141,10 @@ function DependencyPanel() {
             <button disabled={busy||row.present===false} onClick={()=>void run(async()=>setPlan({kind:'portable',value:await desktop('portable_preview',{id:row.id})}))}>预览目录回收</button>
           </div> : <div className="row">
             <select aria-label="卸载方式" value={row.config_only?'purge':mode} disabled={row.config_only} onChange={(event)=>setMode(event.target.value==='purge'?'purge':'remove')}>
-              <option value="remove">remove · 移除软件包</option><option value="purge">purge · 连同登记配置清除</option></select>
+              <option value="remove">remove · 普通卸载</option><option value="purge">purge · 清除登记配置或用户数据</option></select>
             <button disabled={busy||!row.uninstall_available} onClick={()=>void run(async()=>{
               const selectedMode=row.config_only?'purge':mode
-              setPlan({kind:'apt',mode:selectedMode,value:await desktop('deps_preview',{ids:[row.id],purge:selectedMode==='purge'})})
+              setPlan({kind:'manager',mode:selectedMode,value:await desktop('deps_preview',{ids:[row.id],purge:selectedMode==='purge'})})
             })}>模拟卸载</button>
           </div>}
         </>}</div>
@@ -146,25 +153,34 @@ function DependencyPanel() {
     {form && <PortableForm key={form+id} options={rows.data?.rows??[]} busy={busy} row={form==='edit'?row:undefined} cancel={()=>setForm(null)} save={(data)=>void run(async()=>{
       const result=await desktop('portable_register',data);select(result.id);setMessage('已保存便携登记')
     })}/>}
-    {plan && <Confirm title={plan.kind==='apt'?'APT '+plan.mode+' 确认':'便携目录回收确认'}
-      confirm={plan.kind==='apt'?'确认执行 '+plan.mode:'确认移入应用回收站'} busy={busy} close={()=>setPlan(null)} onConfirm={()=>void run(async()=>{
-        const result: {message?:string; error?:string; residues?:Residues}=plan.kind==='apt'
+    {plan && <Confirm title={plan.kind==='manager'?(plan.value.source??'APT')+' '+plan.mode+' 确认':'便携目录回收确认'}
+      confirm={plan.kind==='manager'?'确认执行 '+plan.mode:'确认移入应用回收站'} busy={busy} close={()=>setPlan(null)} onConfirm={()=>void run(async()=>{
+        const result: {message?:string; error?:string; residues?:Residues}=plan.kind==='manager'
           ? await desktop('deps_uninstall',{token:plan.value.token,confirmed:true})
           : await desktop('vault_recycle',{token:plan.value.token,confirmed:true})
         setPlan(null)
         if (!result.error) select('')
-        if (plan.kind==="apt") setResidueUpdate(result.residues??null)
+        if (plan.kind==="manager") setResidueUpdate(result.residues??null)
         setMessage(result.error||result.message||'操作完成')
       })}>
-      {plan.kind==='apt' ? <>
+      {plan.kind==='manager' ? <>
         <p>{plan.value.message} {plan.value.permission}</p>
-        {plan.mode==='purge' && <p className="warning">purge 会清除软件包登记的剩余配置。</p>}
+        {plan.mode==='purge' && <p className="warning">清除模式会永久移除该包管理器负责的配置或数据。</p>}
+        {plan.value.notes?.map((note,index)=><p className="muted" key={index}>{note}</p>)}
+        {!!plan.value.registered_files?.length && <details>
+          <summary>登记路径（{plan.value.registered_files.length} 项）</summary>
+          <VirtualRows label="包管理器登记路径" rows={plan.value.registered_files} height={210} render={(item)=><div>
+            <span className="truncate max-w-[45vw]" title={item.path}>{item.path}</span><br/>
+            <span className="muted">{item.package} · {item.kind==='conffile'?'登记配置':'包管理器处理'}</span>
+          </div>}/>
+          {!plan.value.file_list_complete && <p className="muted">清单可能不完整。</p>}
+        </details>}
         <ul className="confirm-list">{plan.value.changes?.map((change,index)=><li key={index}>{change}</li>)}</ul>
         <p>{plan.value.affected?.map((item)=>item.name).join('、')}</p>
       </> : <ul className="confirm-list">{plan.value.files.map((item)=><li key={item.path}>{item.path}</li>)}</ul>}
       <ErrorNotice error={error}/>
     </Confirm>}
-    {currentResidues && <ResiduePanel residues={currentResidues} update={setResidueUpdate}/>}
+    {currentResidues && <ResiduePanel key={currentResidues.token} residues={currentResidues} update={setResidueUpdate}/>}
   </>
 }
 

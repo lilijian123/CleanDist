@@ -9,11 +9,12 @@ import time
 import psutil
 
 from ..platforms import system
+from .files import protected_cleanup_path
 
 
 CATEGORIES = {'system': '系统缓存与临时文件', 'apps': '应用缓存', 'browser': '浏览器缓存',
               'dev': '开发工具缓存', 'build': '项目构建产物', 'logs': '日志与崩溃转储',
-              'managed': 'AI 与容器数据', 'protected': '系统维护数据'}
+              'ai': 'AI 资产', 'managed': '容器数据', 'protected': '系统维护数据'}
 RISKS = {'low': '低风险', 'medium': '中风险', 'high': '高风险 · 仅查看'}
 WEEK = 7 * 86400
 
@@ -149,7 +150,7 @@ def classify_cleanup(snapshot, *, platform=None, environ=None, home=None, now=No
 
     for path in {join(cache, 'huggingface'), join(home, '.cache/huggingface'), environ.get('HF_HOME'), environ.get('HF_HUB_CACHE'),
                  environ.get('HUGGINGFACE_HUB_CACHE'), join(home, '.ollama/models'), environ.get('OLLAMA_MODELS')}:
-        add(path, 'models', 'managed', 'AI 模型与下载数据', 'high', '模型可能被引用或无法重新下载；请用 Hugging Face / Ollama 对应工具管理。')
+        add(path, 'models', 'ai', 'AI 模型与下载数据', 'high', '模型可能被引用或无法重新下载；可用 Hugging Face / Ollama 对应工具配置外部存储；请保留缓存索引与链接。')
     for path in ((join(local, 'Docker'), join(local, 'containers')) if windows else ('/var/lib/docker', '/var/lib/containers', join(home, '.local/share/containers'))):
         add(path, 'containers', 'managed', '容器镜像与数据', 'high', '可能包含镜像、卷和服务数据；请使用容器工具管理，禁止逐文件回收。')
 
@@ -194,6 +195,12 @@ def classify_cleanup(snapshot, *, platform=None, environ=None, home=None, now=No
             # 保护规则优先于任何更深的缓存/临时目录，包括环境变量指定的重叠位置。
             matched = next((protected_rules[path[:length]] for length in range(len(path)-1, 0, -1)
                             if path[:length] in protected_rules), None)
+        if not matched and protected_cleanup_path(record.path):
+            matched = ('system-path', 'protected', '系统管理路径', 'high',
+                       '仅供查看；软件包文件由系统包管理器处理。', 'all', ())
+        if not matched and path[-1].casefold().endswith(('.safetensors', '.ckpt', '.pt', '.pth', '.onnx')):
+            matched = ('ai-weights', 'ai', 'AI 模型权重', 'high',
+                       '核对引用路径后可迁移至外部存储，并更新加载配置。', 'all', ())
         if protected_only and not matched:
             continue
         for length in range(len(path) - 1, 0, -1):

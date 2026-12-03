@@ -22,14 +22,23 @@ const child = spawn(program, [...parameters,'--settings-dir',join(root,'settings
 const exited = once(child,'exit')
 const messages = createInterface({input:child.stdout})[Symbol.asyncIterator]()
 let id = 0
+let receivedStatePush = false
 let signalTarget: ChildProcess | undefined
+let iconTarget: ChildProcess | undefined
 async function call(action:string,payload:object={}) {
   child.stdin.write(JSON.stringify({id:++id,action,payload})+'\n')
-  const message = await messages.next()
-  assert.equal(message.done,false,'Sidecar closed before reply')
-  const value = JSON.parse(message.value as string)
-  assert.equal(value.id,id)
-  return value.reply
+  while (true) {
+    const message = await messages.next()
+    assert.equal(message.done,false,'Sidecar closed before reply')
+    const value = JSON.parse(message.value as string)
+    if (value.event === 'python-state') {
+      assert.ok(value.payload.files?.workspaces)
+      receivedStatePush = true
+      continue
+    }
+    assert.equal(value.id,id)
+    return value.reply
+  }
 }
 async function data(action:string,payload:object={}) {
   const reply = await call(action,payload)
@@ -72,12 +81,80 @@ try {
   assert.ok((await data('matrix',{workspace:'matrix',scope:'',relative:''})).nodes.length)
   await scanWorkspace('duplicates')
   await data('duplicates',{workspace:'duplicates',scope:'',minimum:1})
+  await data('scan',{workspace:'cleanup',roots:['/usr/share/dpkg'],kind:'folder'})
+  for (let attempt=0;attempt<100;attempt++) {
+    const work = (await data('state')).files.workspaces.cleanup
+    if (!work.busy) {
+      assert.equal(work.errors.length,0,JSON.stringify(work.errors))
+      assert.ok(work.metrics.files>0)
+      break
+    }
+    assert.notEqual(attempt,99,'system helper should complete')
+    await sleep(50)
+  }
+  const applications = join(root,'data','applications')
+  await mkdir(applications,{recursive:true})
+  const iconPath = join(root,'process-test.svg')
+  await writeFile(iconPath,'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>')
+  await writeFile(join(applications,'redesk-test-sleep.desktop'),
+    `[Desktop Entry]\nType=Application\nName=ReDesk test process\nExec=/usr/bin/sleep 30\nIcon=${iconPath}\n`)
+  iconTarget = spawn('/usr/bin/sleep',['30'])
+  for (let attempt=0;attempt<100;attempt++) {
+    const result=await data('process_rows',{query:String(iconTarget.pid)})
+    const row=result.rows.find((item:{key:[number,number]})=>item.key[0]===iconTarget?.pid)
+    if (row) {
+      const icons=await data('process_icons',{keys:[row.key]})
+      if (!icons.pending) {
+        assert.match(String(Object.values(icons.icons)[0]),/^data:image\/svg\+xml;base64,/)
+        break
+      }
+    }
+    assert.notEqual(attempt,99,'desktop entry icon should load')
+    await sleep(75)
+  }
+  iconTarget.kill()
+
+  const longTrace = join(root,'settings','long-traces')
+  const output = join(root,'raw-trace')
+  await mkdir(longTrace,{recursive:true})
+  await mkdir(output)
+  const sessionId = '1'.repeat(32)
+  const rawPath = join(output,'capture.blktrace')
+  const raw = Buffer.alloc(48)
+  raw.writeUInt32LE(0x65617407,0)
+  raw.writeUInt32LE(1,4)
+  raw.writeBigUInt64LE(9000n,8)
+  raw.writeBigUInt64LE(128n,16)
+  raw.writeUInt32LE(4096,24)
+  raw.writeUInt32LE((1<<16)|7,28)
+  raw.writeUInt32LE(8<<20,36)
+  await writeFile(rawPath,raw)
+  await writeFile(join(longTrace,sessionId+'.json'),JSON.stringify({
+    id:sessionId,started_at:Date.now()/1000,status:'stopped',dropped:0,bytes_written:raw.length,
+    directory:output,raw_path:rawPath,_device_numbers:{'/dev/sda':8<<20},export:{status:'idle'},
+  }))
+  assert.equal((await data('state')).long_trace.sessions[0].id,sessionId)
+  await data('long_trace_convert',{id:sessionId})
+  for(let attempt=0;attempt<400;attempt++) {
+    const conversion=(await data('state')).long_trace.sessions[0].export
+    if(conversion.status==='done') {
+      assert.equal(await readFile(join(output,'sda.trace'),'utf8'),'0 0 128 8 1\n')
+      break
+    }
+    assert.equal(conversion.status,'running',conversion.error)
+    assert.notEqual(attempt,399,'long trace conversion should complete')
+    await sleep(50)
+  }
+  const missingPurgePhrase=await call('vault_purge',{ids:['test'],confirmed:true})
+  assert.equal(missingPurgePhrase.ok,false)
+  assert.match(missingPurgePhrase.error,/输入/)
+
   const host = await call('process_stop',{key:[process.pid,1],confirmed:true})
   assert.equal(host.ok,false)
-  assert.match(host.error,/CleanDist 宿主/)
+  assert.match(host.error,/ReDesk 宿主/)
   const protectedLimit = await call('process_limit_apply',{key:[process.pid,1],confirmed:true,cpu_cores:1})
   assert.equal(protectedLimit.ok,false)
-  assert.match(protectedLimit.error,/CleanDist 宿主/)
+  assert.match(protectedLimit.error,/ReDesk 宿主/)
 
   signalTarget = spawn('/usr/bin/python3', ['-c', 'import signal,sys; signal.signal(signal.SIGTERM, lambda *_: sys.exit(26)); print("ready", flush=True); signal.pause()'])
   const targetExited = once(signalTarget,'exit')
@@ -102,11 +179,13 @@ try {
   assert.match(await readFile(join(demo.path,'运行日志.log'),'utf8'),/demo data/)
   await data('demo',{enabled:false})
   assert.equal((await data('state')).demo.running,false)
+  assert.equal(receivedStatePush,true,'Sidecar emits unsolicited progress snapshots')
   await data('_stop_sidecar')
   child.stdin.end()
   assert.deepEqual(await exited,[0,null])
-  console.log('Linux sidecar passed: bootstrap, scan, stale file rejection, one-use preview, PID/SIGTERM boundary, demo lifecycle, shutdown.')
+  console.log('Linux sidecar passed: bootstrap, scan, stale file rejection, one-use preview, detached MQSim conversion, typed purge, PID/SIGTERM boundary, demo lifecycle, shutdown.')
 } finally {
+  if (iconTarget?.exitCode===null && iconTarget.signalCode===null) iconTarget.kill()
   if (signalTarget?.exitCode===null && signalTarget.signalCode===null) signalTarget.kill()
   child.stdin.end()
   if (child.exitCode===null && child.signalCode===null) child.kill()

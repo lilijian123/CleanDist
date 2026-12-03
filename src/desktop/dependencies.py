@@ -12,9 +12,10 @@ import subprocess
 import threading
 import uuid
 
-from ..platforms.uninstall_residues import (apt_manifest, apt_owner, appx_cache, file_identity,
+from ..core.files import protected_cleanup_path, validate_plain_path
+from ..platforms.uninstall_residues import (apt_manifest, apt_owner, apt_registered_files, appx_cache, file_identity,
                                  desktop_manifest, desktop_shared,
-                                 user_cache_manifest, cache_files, cache_status, check_user_cache)
+                                 user_cache_manifest, cache_files, cache_status, check_user_cache, linux_residue_hints, flatpak_user_directory)
 
 # Run the distribution's Python, not a venv: Ubuntu ships python3-apt there.
 # target_versions is APT's version/alternative/virtual-package resolution.
@@ -86,15 +87,17 @@ ConvertTo-Json -InputObject @($rows) -Depth 6 -Compress
 
 
 class ResiduePreview:
-    def __init__(self, entries, notes, complete=True):
+    def __init__(self, entries, notes, complete=True, review_only=()):
         self.token = uuid.uuid4().hex
         self.entries = {uuid.uuid4().hex: entry for entry in entries}
         self.notes = notes
         self.complete = complete
+        self.review_only = list(review_only)
 
     def public(self, include_items=True):
         result = dict(token=self.token, count=len(self.entries), notes=self.notes, complete=self.complete)
         if include_items:
+            result['review_only'] = self.review_only
             result['items'] = [dict(id=key, path=item['path'], owner=item['owner'], bytes=item['identity'][2],
                                     evidence=item['evidence']) for key, item in self.entries.items()]
         return result
@@ -136,7 +139,7 @@ class DependencyService:
             result = self._runner(command)
         else:
             try:
-                result = subprocess.run(command, capture_output=True, text=True,
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                     encoding='utf-8-sig', errors='replace', timeout=timeout,
                     env=dict(os.environ, LC_ALL='C'), shell=False,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
@@ -227,7 +230,48 @@ class DependencyService:
                 lookup[name] = group[0]
         return lookup
 
-    def _collect(self):
+    def _managed_linux_apps(self, source):
+        if source == 'Snap':
+            lines = self._run(['/usr/bin/snap', 'list']).splitlines()
+            rows = []
+            for line in lines[1:]:
+                columns = line.split(None, 5)
+                if len(columns) != 6:
+                    raise ValueError('Snap 列表格式不可识别')
+                name, version, revision, _, _, notes = columns
+                if not re.fullmatch(r'[a-z0-9][a-z0-9-]*(?:_[a-z0-9]+)?', name):
+                    continue
+                system = name == 'snapd' or bool(set(notes.split(',')) & {'base', 'kernel', 'gadget', 'snapd', 'core'})
+                rows.append(dict(id='snap:' + name, name=name, version=version, revision=revision,
+                                 source=source, system=system))
+            return rows
+        rows = []
+        output = self._run(['/usr/bin/flatpak', 'list', '--app', '--columns=ref:full,installation:full,active:full'])
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) != 3:
+                raise ValueError('Flatpak 列表格式不可识别')
+            ref, install, active = fields
+            if ref.count('/') == 2:
+                ref = 'app/' + ref
+            if not re.fullmatch(r'app/[A-Za-z0-9_.-]+/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+', ref):
+                raise ValueError('Flatpak 应用引用不可识别')
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', install) or install.startswith('-'):
+                raise ValueError('Flatpak 安装范围不可识别')
+            rows.append(dict(id=f'flatpak:{install}:{ref}', name=ref.split('/')[1],
+                             version=active, ref=ref, installation=install, source=source))
+        return rows
+
+    @staticmethod
+    def _manager_signature(row):
+        return tuple(row.get(key) for key in ('id', 'version', 'revision', 'uninstall_command'))
+
+    @staticmethod
+    def _flatpak_data_shared(row, installed):
+        return any(other['source'] == 'Flatpak' and other['name'] == row['name']
+                   and other['id'] != row['id'] for other in installed)
+
+    def _collect(self, required_source=None):
         errors = []
         if self._platform == 'Linux':
             try:
@@ -245,6 +289,15 @@ class DependencyService:
             for row in rows:
                 row['orphan'] = bool(row.get('auto') and not row.get('essential') and row['id'] in orphan_ids)
                 row['orphan_reason'] = 'APT 模拟 autoremove 列出的自动安装包' if row['orphan'] else ''
+            for source, binary in (('Snap', '/usr/bin/snap'), ('Flatpak', '/usr/bin/flatpak')):
+                if not Path(binary).is_file() and source != required_source:
+                    continue
+                try:
+                    rows.extend(self._managed_linux_apps(source))
+                except (OSError, ValueError) as error:
+                    if source == required_source:
+                        raise
+                    errors.append(f'{source} 应用列表不可用：{error}')
         elif self._platform == 'Windows':
             rows = json.loads(self._run(self._powershell(WINDOWS_QUERY)))
         else:
@@ -341,7 +394,7 @@ class DependencyService:
                 'dependencies': [self._public(self._rows[target]) if target in self._rows else
                     {'id': target, 'name': target, 'dependency_status': 'unknown'} for target in row.get('dependencies') or []],
                 'reverse_dependencies': [self._public(self._rows[target]) for target in row['reverse_ids']],
-                'uninstall_available': row['source'] == 'APT' or (row['source'] == 'AppX' and not row.get('framework') and not row.get('system'))
+                'uninstall_available': row['source'] == 'APT' or (row['source'] in ('Snap', 'Flatpak') and not row.get('system')) or (row['source'] == 'AppX' and not row.get('framework') and not row.get('system'))
                     or (row['source'] == 'Desktop' and bool(row.get('uninstall_command')))}
 
     def _selection(self, ids):
@@ -358,6 +411,8 @@ class DependencyService:
             raise ValueError('不在此入口卸载系统组件、必需包或 AppX 框架')
         if rows[0]['source'] == 'Desktop' and (len(rows) != 1 or not rows[0].get('uninstall_command')):
             raise ValueError('每次请选择一个具有正式卸载入口的桌面应用')
+        if rows[0]['source'] in ('Snap', 'Flatpak') and len(rows) != 1:
+            raise ValueError('每次请选择一个 Snap 或 Flatpak 应用')
         return rows
 
     def _apt_plan(self, rows, mode, installed):
@@ -388,20 +443,36 @@ class DependencyService:
                 raise ValueError('请等待依赖扫描完成')
             rows = self._selection(ids)
             source = rows[0]['source']
-            if type(purge) is not bool or (purge and source != 'APT'):
-                raise ValueError('仅 APT 可选择同时清除已登记配置')
+            if type(purge) is not bool or (purge and source not in ('APT', 'Snap', 'Flatpak')):
+                raise ValueError('此来源不支持清除配置或数据')
             if not purge and any(row.get('config_only') for row in rows):
                 raise ValueError('这个软件包只剩配置，请使用清除配置')
             mode = 'purge' if purge else 'remove'
+            files, notes = [], []
+            if purge and source == 'Flatpak' and self._flatpak_data_shared(rows[0], self._rows.values()):
+                raise ValueError('同一 Flatpak 应用还有其他安装或分支，不能清除共享的用户数据')
             if source == 'APT':
                 changes, affected = self._apt_plan(rows, mode, self._rows)
                 permission = 'APT 将请求管理员授权。'
+                files, notes = apt_registered_files(self._run, affected, mode)
+                notes.append('清单列出包管理器登记路径。维护脚本和共享目录的实际变化需卸载后核验。')
             else:
                 changes, affected = [], [self._public(row) for row in rows]
                 selected = {row['id'] for row in rows}
                 if source == 'AppX' and any(set(row['reverse_ids']) - selected for row in rows):
                     raise ValueError('仍有已知 AppX 反向依赖，请先在系统设置中处理')
                 permission = '当前用户 AppX 正规卸载' if source == 'AppX' else '打开登记的卸载程序；可能弹出系统权限或应用确认窗口'
+            if source == 'Snap':
+                permission = 'Snap 将请求系统授权。'
+                notes.append('清除模式跳过卸载时的自动快照。' if purge else '由 Snap 管理卸载及可用的自动快照。')
+            if source == 'Flatpak':
+                permission = f"安装范围 {rows[0]['installation']}。"
+                notes.append('清除模式会删除当前用户应用数据及权限记录。' if purge else '普通卸载保留当前用户应用数据。')
+            if source in ('Snap', 'Flatpak'):
+                if source == 'Snap' or purge:
+                    files = [dict(package=row['owner'], path=row['path'], kind='managed_data')
+                             for row in linux_residue_hints(rows, notes) if not row['path'].endswith('.desktop')]
+                notes.append('该工具的完整删除清单不可预知。')
             token = uuid.uuid4().hex
             config_only = all(row.get('config_only') for row in affected)
             estimate = None
@@ -409,9 +480,10 @@ class DependencyService:
                 estimate = sum(row.get('installed_size', 0) for row in affected)
             result = {'token': token, 'source': source, 'purge': purge, 'config_only': config_only,
                 'affected': affected, 'changes': changes, 'count': len(affected), 'space_bytes_estimate': estimate,
-                'permission': permission, 'message': 'APT 将永久删除这些包登记的剩余配置。' if config_only else '以下应用将正式卸载。'}
+                'registered_files': files, 'file_list_complete': source == 'APT' and len(notes) == 1,
+                'notes': notes, 'permission': permission, 'message': 'APT 将永久删除这些包登记的剩余配置。' if config_only else '以下应用将正式卸载。'}
             self._previews = {token: {'ids': [row['id'] for row in rows], 'source': source, 'mode': mode,
-                'signatures': [(row['id'], row.get('version'), row.get('uninstall_command')) for row in rows],
+                'signatures': [self._manager_signature(row) for row in rows],
                 'changes': changes, 'result': result}}
             return result
 
@@ -426,12 +498,19 @@ class DependencyService:
                 raise ValueError('请等待依赖扫描完成')
             rows = self._selection(preview['ids'])
             notes, owned = [], []
-            fresh, _ = self._collect()
-            if preview['source'] == 'APT':
+            flatpak_data = None
+            source = preview['source']
+            fresh, _ = self._collect(required_source=source)
+            if source == 'APT':
                 changes, affected = self._apt_plan(rows, preview['mode'], fresh)
                 versions = [(row['id'], row['version']) for row in affected]
                 if changes != preview['changes'] or versions != [(row['id'], row['version']) for row in preview['result']['affected']]:
                     raise ValueError('包管理器模拟结果已经变化，请重新预览并确认')
+                files, listing_errors = apt_registered_files(self._run, affected, preview['mode'])
+                previous = preview['result']
+                if (files != previous['registered_files'] or
+                        (not listing_errors) != previous['file_list_complete']):
+                    raise ValueError('登记文件清单已经变化，请重新预览并确认')
                 command = ['/usr/bin/apt-get', '--assume-yes', '--no-download', preview['mode'], '--', *[row['name'] for row in rows]]
                 if not hasattr(os, 'geteuid') or os.geteuid() != 0:
                     authorization = shutil.which('pkexec')
@@ -441,11 +520,33 @@ class DependencyService:
                 owned = apt_manifest(self._run, affected, notes)
                 caches = user_cache_manifest(self._run, affected, notes)
             else:
-                signatures = [(id, fresh.get(id, {}).get('version'), fresh.get(id, {}).get('uninstall_command')) for id in preview['ids']]
+                signatures = [self._manager_signature(fresh.get(id, {})) for id in preview['ids']]
                 if signatures != preview['signatures'] or any(id not in fresh for id in preview['ids']):
                     raise ValueError('应用登记已经变化，请重新预览并确认')
                 rows = [fresh[id] for id in preview['ids']]
-                if preview['source'] == 'AppX':
+                if source == 'Snap':
+                    if rows[0].get('system'):
+                        raise ValueError('不在此入口卸载 Snap 系统组件')
+                    authorization = '/usr/bin/pkexec'
+                    command = ['/usr/bin/snap', 'remove', *(['--purge'] if preview['mode'] == 'purge' else []), rows[0]['name']]
+                    if os.geteuid() != 0:
+                        command.insert(0, authorization)
+                elif source == 'Flatpak':
+                    purge = preview['mode'] == 'purge'
+                    if purge and self._flatpak_data_shared(rows[0], fresh.values()):
+                        raise ValueError('同一 Flatpak 应用还有其他安装或分支，不能清除共享的用户数据')
+                    install = rows[0]['installation']
+                    scope = '--user' if install == 'user' else '--system' if install == 'system' else '--installation=' + install
+                    command = ['/usr/bin/flatpak', 'uninstall', scope, '--assumeyes', '--no-related',
+                               *(['--delete-data'] if purge else []), rows[0]['ref']]
+                    if not purge:
+                        try:
+                            flatpak_data = flatpak_user_directory(rows[0])
+                        except FileNotFoundError:
+                            pass
+                        except (OSError, ValueError) as failure:
+                            notes.append(str(failure))
+                elif source == 'AppX':
                     if any(fresh[id].get('system') or fresh[id].get('framework') or
                            any(id in (row.get('dependencies') or []) and row['id'] not in preview['ids'] for row in fresh.values()) for id in preview['ids']):
                         raise ValueError('应用依赖已经变化，请重新预览并确认')
@@ -468,7 +569,7 @@ class DependencyService:
             error = str(failure)
         finally:
             try:
-                fresh, errors = self._collect()
+                fresh, errors = self._collect(required_source=source)
                 with self._lock:
                     self._rows, self._errors = fresh, errors
                     self._rebuild()
@@ -479,15 +580,31 @@ class DependencyService:
         with self._lock:
             self._busy = False
             remaining = [row['id'] for row in preview['result']['affected'] if row['id'] in self._rows] if verified else []
-            if verified and preview['mode'] == 'purge':
+            if verified and source == 'APT' and preview['mode'] == 'purge':
                 affected_names = {row['name'] for row in preview['result']['affected']}
                 remaining = [row['id'] for row in self._rows.values()
                              if row['source'] == 'APT' and row['name'] in affected_names]
+            if verified and source == 'APT' and preview['mode'] == 'remove':
+                remaining = [id for id in remaining if not self._rows[id].get('config_only')]
             completed = verified and not error and not remaining
             self._residues = None
             if completed:
+                review_only = linux_residue_hints(preview['result']['affected'], notes) if source in ('APT', 'Snap', 'Flatpak') else []
                 entries = []
-                if preview['source'] == 'APT':
+                if source == 'APT':
+                    for item in preview['result']['registered_files']:
+                        path = Path(item['path'])
+                        if path.parent != Path('/usr/share/applications') or path.suffix != '.desktop':
+                            continue
+                        try:
+                            validate_plain_path(path)
+                        except (ValueError, FileNotFoundError):
+                            continue
+                        except OSError as failure:
+                            notes.append(f'{path} 无法核验：{failure}')
+                            continue
+                        review_only.append(dict(path=str(path), owner=item['package'],
+                                                evidence='卸载前由 dpkg 登记的系统桌面入口'))
                     for entry in owned:
                         try:
                             if (file_identity(entry['path']) == entry['identity'] and
@@ -511,7 +628,21 @@ class DependencyService:
                         except (ValueError, OSError) as failure:
                             notes.append(f'无法核验 systemd 用户缓存：{failure}')
                     scope = '检查 dpkg 登记的 /etc 配置和 systemd 用户服务明确声明的独占缓存。'
-                elif preview['source'] == 'AppX':
+                elif source in ('Snap', 'Flatpak'):
+                    if flatpak_data is not None and not self._flatpak_data_shared(rows[0], self._rows.values()):
+                        root, identity = flatpak_data
+                        try:
+                            if flatpak_user_directory(rows[0]) == flatpak_data:
+                                fields = dict(package=rows[0]['id'], owner=rows[0]['name'], flatpak_app=rows[0]['name'],
+                                              flatpak_identity=identity, evidence='Flatpak 唯一应用标识与用户目录身份')
+                                entries.extend(cache_files(root, fields, notes))
+                                review_only = [item for item in review_only if item['path'] != str(root) or not entries]
+                        except FileNotFoundError:
+                            pass
+                        except (OSError, ValueError) as failure:
+                            notes.append(str(failure))
+                    scope = '检查应用标识对应的用户数据和登记。仍需人工核对的路径以只读方式列出。'
+                elif source == 'AppX':
                     entries = appx_cache(rows, self._rows, notes)
                     scope = '仅列出当前用户包系列的 LocalCache 和 TempState 普通文件。'
                 else:
@@ -525,7 +656,15 @@ class DependencyService:
                         except (OSError, ValueError) as failure:
                             notes.append(str(failure))
                     scope = '检查卸载登记中引用的程序、图标和卸载器。'
-                self._residues = ResiduePreview(entries, [*dict.fromkeys(notes), scope], not notes)
+                review = {item['path']: item for item in review_only}
+                recyclable = []
+                for entry in entries:
+                    if protected_cleanup_path(entry['path']):
+                        review[entry['path']] = dict(path=entry['path'], owner=entry['owner'],
+                                                     evidence='受保护路径，由系统包管理器处理')
+                    else:
+                        recyclable.append(entry)
+                self._residues = ResiduePreview(recyclable, [*dict.fromkeys(notes), scope], not notes, review.values())
             self._result = {'completed': completed, 'verified': verified, 'remaining': remaining,
                 'residues': self._residues.public(False) if self._residues else None,
                 'output': output[-2000:], 'error': error,
@@ -545,7 +684,8 @@ class DependencyService:
                 raise ValueError('请选择当前残留预览中的文件并确认')
             if self._recycle_residue is None:
                 raise ValueError('应用回收站尚未就绪')
-            installed, _ = self._collect()
+            needs_flatpak = any('flatpak_app' in preview.entries[key] for key in ids)
+            installed, _ = self._collect(required_source='Flatpak' if needs_flatpak else None)
             families = {r.get('package_family_name', '').casefold() for r in installed.values()}
             status, cache_error = None, ''
             if any('cache_name' in preview.entries[i] for i in ids):
@@ -557,12 +697,20 @@ class DependencyService:
             for key in ids:
                 item = preview.entries[key]
                 try:
+                    if protected_cleanup_path(item['path']):
+                        raise ValueError('受保护路径由系统包管理器处理')
                     if item['package'] in installed or ('family' in item and item['family'].casefold() in families):
                         raise ValueError('软件已重新登记或包系列仍在使用')
                     if 'dpkg_owner' in item and not apt_owner(self._run, item['path'], item['dpkg_owner'], allow_missing=True):
                         raise ValueError('配置文件归属已经变化或无法核验')
                     if item.get('desktop') and desktop_shared(Path(item['path']), installed, item['package']):
                         raise ValueError('文件已被其他应用登记')
+                    if 'flatpak_app' in item:
+                        app_id = item['flatpak_app']
+                        root, identity = flatpak_user_directory({'name': app_id})
+                        if (identity != tuple(item['flatpak_identity']) or root not in Path(item['path']).parents
+                                or any(row['source'] == 'Flatpak' and row['name'] == app_id for row in installed.values())):
+                            raise ValueError('Flatpak 用户目录已变化或仍有安装使用')
                     if 'cache_name' in item:
                         if status is None:
                             raise ValueError(f'无法核验用户缓存：{cache_error}')

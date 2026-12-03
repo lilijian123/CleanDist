@@ -2,49 +2,63 @@ import { useState, type FormEvent } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { ErrorNotice, Panel, useDesktop, useOperation } from '../components/ui'
 import { desktop } from '../lib/tauri'
-import { usePreferences, type Theme } from '../lib/store'
+import type { Boot, Calls } from '../lib/contracts'
+import type { Theme } from '../lib/store'
 
 export function SettingsPage() {
   const {boot,state:{demo}} = useDesktop()
   const client = useQueryClient()
   const {busy,run,error} = useOperation()
-  const {theme,setTheme} = usePreferences()
+  const [theme,setTheme] = useState(boot.theme)
   const [model,setModel] = useState(boot.model)
   const [key,setKey] = useState('')
   const [message,setMessage] = useState('')
-  function save(event:FormEvent<HTMLFormElement>) {
+
+  function update(settings:Calls['settings_save'][1]) {
+    client.setQueryData<Boot>(['bootstrap'],(current)=>({...(current??boot),...settings}))
+  }
+  function save(event:FormEvent<HTMLFormElement>, input:Calls['settings_save'][0], feedback:string) {
     event.preventDefault()
     void run(async()=>{
-      const settings=await desktop('settings_save',{theme,model,...(key?{key}:{})})
-      client.setQueryData(['bootstrap'],{...boot,...settings})
-      setKey('');setMessage('设置已保存')
+      update(await desktop('settings_save',input))
+      if (input.key) setKey('')
+      setMessage(feedback)
     })
   }
   async function clear() {
-    const settings=await desktop('settings_clear_key')
-    client.setQueryData(['bootstrap'],{...boot,...settings})
-    setKey('');setMessage('已移除保存的 Key')
+    update(await desktop('settings_clear_key'))
+    setKey('')
+    setMessage('API Key 已移除')
   }
-  return <><h1>设置与演示</h1><ErrorNotice error={error||boot.settings_error}/>
-    <Panel title="外观与 DeepSeek">
-      <form className="stack" onSubmit={save}>
+  return <><h1>设置</h1><ErrorNotice error={error||boot.settings_error}/>
+    <Panel title="外观">
+      <form className="row" onSubmit={(event)=>save(event,{theme},'外观已保存')}>
         <label>主题 <select value={theme} onChange={(event)=>setTheme(event.target.value as Theme)}>
           <option value="dark">深色</option><option value="light">浅色</option></select></label>
+        <button className="primary" disabled={busy||theme===boot.theme}>保存外观</button>
+      </form>
+    </Panel>
+    <Panel title="DeepSeek 模型">
+      <form className="row" onSubmit={(event)=>save(event,{model},'模型已保存')}>
         <label>模型 <select value={model} onChange={(event)=>setModel(event.target.value)}>
           {boot.models.map((name)=><option key={name}>{name}</option>)}</select></label>
-        <label>API Key <input type="password" value={key} autoComplete="new-password" spellCheck={false} onChange={(event)=>setKey(event.target.value)}
-          onCopy={(event)=>event.preventDefault()} onCut={(event)=>event.preventDefault()} onDragStart={(event)=>event.preventDefault()}
-          placeholder={boot.has_key?'已配置 · 留空保留':'输入 DeepSeek API Key'}/></label>
-        <p className="muted">Python 将密钥加密保存至本机 .env，使用独立 .env.key。界面只显示配置状态。</p>
-        <div className="row"><button className="primary" disabled={busy}>保存设置</button>
-          <button type="button" disabled={busy||!boot.has_key} onClick={()=>void run(clear)}>移除已保存的 Key</button></div>
+        <button className="primary" disabled={busy||model===boot.model}>保存模型</button>
       </form>
-      <p role="status">{message}</p>
+    </Panel>
+    <Panel title="API Key">
+      <form className="row" onSubmit={(event)=>save(event,{key},'API Key 已保存')}>
+        <label>DeepSeek API Key <input type="password" value={key} autoComplete="new-password" spellCheck={false}
+          onChange={(event)=>setKey(event.target.value)} onCopy={(event)=>event.preventDefault()}
+          onCut={(event)=>event.preventDefault()} onDragStart={(event)=>event.preventDefault()}
+          placeholder={boot.has_key?'已配置':'未配置'}/></label>
+        <button className="primary" disabled={busy||!key.trim()}>保存 Key</button>
+        <button type="button" disabled={busy||!boot.has_key} onClick={()=>void run(clear)}>移除已保存的 Key</button>
+      </form>
     </Panel>
     <Panel title="体验演示">
-      <p className="muted">启动约 2 分钟的测试负载，持有约 32 MB 内存并追加约 16 MB 日志。停止操作仅结束本应用启动的测试进程。</p>
-      {demo.path && <p>演示目录 {demo.path}</p>}
+      {demo.path && <p className="muted">{demo.path}</p>}
       <button disabled={busy} onClick={()=>void run(async()=>{await desktop('demo',{enabled:!demo.running})})}>{demo.running?'停止演示':'启动体验演示'}</button>
     </Panel>
+    <p role="status">{message}</p>
   </>
 }

@@ -163,26 +163,39 @@ class FileService:
             def progress(root, update):
                 with self._lock:
                     if generation == self._generation and not cancel.is_set():
-                        observed[str(root)] = update.files
-                        self._progress = dict(done=sum(observed.values()), total=0, stage=update.stage)
+                        observed[str(root)] = (update.files, update.skipped)
+                        self._progress = dict(done=sum(files for files, _ in observed.values()), total=0,
+                                              skipped=sum(skipped for _, skipped in observed.values()),
+                                              stage=update.stage)
 
             def work():
                 try:
                     batch = scan_batch(paths, cancel=cancel, progress=progress,
                                        minimum_bytes=minimum if self._purpose == 'duplicates' else 0)
-                    analysis = analyze_batch(batch, cancel=cancel, purpose=self._purpose)
                     with self._lock:
-                        if generation != self._generation or cancel.is_set() or analysis is None:
+                        if generation != self._generation:
                             return
+                        self._progress = dict(done=len(batch.files), total=len(batch.files),
+                                              skipped=batch.skipped, stage='整理结果')
+                    analysis = analyze_batch(batch, purpose=self._purpose)
+                    with self._lock:
+                        if generation != self._generation:
+                            return
+                        if cancel.is_set() and not batch.cancelled:
+                            batch = replace(batch, _cancelled=True)
                         self._install(batch, analysis)
-                        self._status = '扫描完成' if batch.complete else '扫描完成，部分位置未确认'
-                        self._progress = dict(done=len(batch.files), total=len(batch.files), stage='完成')
-                        if self._purpose == 'duplicates':
+                        if batch.cancelled:
+                            self._status = '已停止 · 部分结果'
+                        else:
+                            self._status = '扫描完成' if batch.complete else '扫描完成 · 覆盖不完整'
+                        self._progress = dict(done=len(batch.files), total=len(batch.files), skipped=batch.skipped,
+                                              stage='已停止' if batch.cancelled else '完成')
+                        if self._purpose == 'duplicates' and not batch.cancelled:
                             self._busy = False
                             self.duplicates(minimum=minimum)
                 except Exception as error:
                     with self._lock:
-                        if generation == self._generation and not cancel.is_set():
+                        if generation == self._generation:
                             self._errors = [str(error)]
                             self._status = '扫描未完成'
                 finally:
@@ -215,6 +228,10 @@ class FileService:
     def cancel(self):
         with self._lock:
             if self._operation['busy']:
+                return self.state()
+            if self._busy:
+                self._cancel.set()
+                self._status = '正在停止…'
                 return self.state()
             self._cancel.set()
             self._cancel = threading.Event()
@@ -260,10 +277,10 @@ class FileService:
             return group, 'high', classified.reason, True
         return group, group.risk, group.reason, key in self._readonly
 
-    def groups(self, tool='cleanup', scope='', risk='', query='', category=''):
+    def groups(self, tool='cleanup', scope='', risk='', query='', category='', minimum=0):
         with self._lock:
             tool = self._tool(tool)
-            records = self._selection(tool, '', scope, query, 0)
+            records = self._selection(tool, '', scope, query, minimum)
             by_group = {}
             for record in records:
                 group, item_risk, _, _ = self._metadata(tool, record)
@@ -278,15 +295,36 @@ class FileService:
                     result.append(dict(id=key, name=group.name, category=group.category, risk=group.risk,
                                        reason=group.reason, recommended=group.recommended, count=len(selected),
                                        bytes=sum(record.size for record in selected),
-                                       readonly=all(record_key(record) in self._readonly for record in selected), keep_one=group.keep_one))
+                                       readonly=all(record_key(record) in self._readonly for record in selected),
+                                       keep_one=group.keep_one))
+                    if group.keep_one:
+                        result[-1]['keep_suggestions'] = {
+                            rule: str(self._duplicate_keep(group.records, rule).path)
+                            for rule in ('oldest', 'newest', 'shallowest')
+                        }
             return result
 
-    def rows(self, tool='cleanup', group='', scope='', query='', minimum=0, offset=0, limit=100):
+    def rows(self, tool='cleanup', group='', scope='', query='', minimum=0, offset=0, limit=100,
+             risk='', category='', sort='bytes', descending=True):
         if type(offset) is not int or offset < 0 or type(limit) is not int or limit < 1:
             raise ValueError('无效的分页参数')
+        if sort not in ('name', 'path', 'bytes', 'risk', 'group') or type(descending) is not bool:
+            raise ValueError('无效的排序条件')
         with self._lock:
             tool = self._tool(tool)
             records = self._selection(tool, group, scope, query, minimum)
+            if risk or category:
+                records = [record for record in records if (not risk or self._metadata(tool, record)[1] == risk)
+                           and (not category or self._record_groups[tool][record_key(record)].category == category)]
+            if sort != 'bytes' or not descending:
+                sort_keys = {
+                    'name': lambda record: record.path.name.casefold(),
+                    'path': lambda record: self._paths[record_key(record)],
+                    'bytes': lambda record: record.size,
+                    'risk': lambda record: ('low', 'medium', 'high').index(self._metadata(tool, record)[1]),
+                    'group': lambda record: self._record_groups[tool][record_key(record)].name,
+                }
+                records = sorted(records, key=sort_keys[sort], reverse=descending)
             rows = []
             for record in records[offset:offset + min(limit, 200)]:
                 item, risk, reason, readonly = self._metadata(tool, record)
@@ -415,10 +453,20 @@ class FileService:
         return dict(path=analysis.directories[relative].name if relative in analysis.directories else '文件明细',
                     relative=relative, parent=parent, nodes=nodes)
 
+    @staticmethod
+    def _duplicate_keep(records, rule):
+        keys = {
+            'oldest': lambda record: record.modified_ns,
+            'newest': lambda record: -record.modified_ns,
+            'shallowest': lambda record: len(record.path.parts),
+        }
+        key = keys[rule]
+        return min(records, key=lambda record: (key(record), record_key(record)))
+
     def _resolve_ids(self, selection, tool):
         if not isinstance(selection, dict):
             return selection
-        if set(selection) - {'groups', 'ids', 'excluded', 'recommended', 'scope', 'query', 'risk', 'minimum', 'category'}:
+        if set(selection) - {'groups', 'ids', 'excluded', 'recommended', 'scope', 'query', 'risk', 'minimum', 'category', 'keep'}:
             raise ValueError('无效的选择描述')
         group_ids, explicit, excluded = (selection.get(field, []) for field in ('groups', 'ids', 'excluded'))
         if any(not isinstance(items, list) or any(not isinstance(key, str) for key in items)
@@ -427,8 +475,9 @@ class FileService:
         scope = self._scope(selection.get('scope', ''))
         query, risk, minimum = selection.get('query', ''), selection.get('risk', ''), selection.get('minimum', 0)
         category = selection.get('category', '')
+        keep = selection.get('keep', '')
         if (not isinstance(query, str) or risk not in ('', 'low', 'medium', 'high')
-                or not isinstance(category, str)
+                or not isinstance(category, str) or keep not in ('', 'oldest', 'newest', 'shallowest')
                 or type(minimum) not in (int, float) or not math.isfinite(minimum) or minimum < 0):
             raise ValueError('无效的选择筛选条件')
         query = query.strip().casefold()
@@ -455,7 +504,8 @@ class FileService:
             candidates = [record for record in records if record_key(record) not in self._readonly
                           and record_key(record) not in excluded]
             if group.keep_one and len(candidates) == len(group.records):
-                candidates = candidates[1:]
+                retained = self._duplicate_keep(candidates, keep) if keep else candidates[0]
+                candidates.remove(retained)
             chosen.update((record_key(record), None) for record in candidates)
         chosen.update((key, None) for key in explicit if key not in excluded)
         return list(chosen)

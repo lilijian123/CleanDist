@@ -112,6 +112,12 @@ async fn export_trace(
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("请以普通用户启动 ReDesk");
+        std::process::exit(1);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
@@ -138,7 +144,7 @@ fn main() {
                 .spawn()?;
             *bridge.child.lock().unwrap() = Some(child);
 
-            let response_bridge = bridge.clone();
+            let window = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = events.recv().await {
                     match event {
@@ -146,10 +152,14 @@ fn main() {
                             let Ok(mut message) = serde_json::from_slice::<Value>(&line) else {
                                 continue;
                             };
+                            if message["event"] == "python-state" {
+                                let _ = window.emit_to("main", "python-state", message["payload"].take());
+                                continue;
+                            }
                             let Some(id) = message["id"].as_u64() else {
                                 continue;
                             };
-                            if let Some(send) = response_bridge.pending.lock().unwrap().remove(&id) {
+                            if let Some(send) = bridge.pending.lock().unwrap().remove(&id) {
                                 let _ = send.send(message["reply"].take());
                             }
                         }
@@ -158,30 +168,14 @@ fn main() {
                         _ => {}
                     }
                 }
-                response_bridge.child.lock().unwrap().take();
-                response_bridge.pending.lock().unwrap().clear();
+                bridge.child.lock().unwrap().take();
+                bridge.pending.lock().unwrap().clear();
             });
 
-            let window = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if bridge.closing.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    match bridge.request("state", json!({})).await {
-                        Ok(mut reply) if reply["ok"] == true => {
-                            let _ = window.emit_to("main", "python-state", reply["data"].take());
-                        }
-                        Err(_) if bridge.child.lock().unwrap().is_none() => break,
-                        _ => {}
-                    }
-                }
-            });
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("start CleanDist")
+        .expect("start ReDesk")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
                 api.prevent_exit();

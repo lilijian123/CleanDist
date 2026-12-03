@@ -152,8 +152,14 @@ class ProcessService:
                 self._icon_pending.discard(key)
                 if key not in active or self._closed.is_set(): continue
                 data = images.get(key, b'')
-                self._icons[key] = ('data:image/png;base64,'+base64.b64encode(data).decode('ascii')
-                                   if isinstance(data,bytes) and data.startswith(b'\x89PNG\r\n\x1a\n') and len(data)<=65536 else '')
+                if isinstance(data, tuple) and data[0] == 'image/svg+xml':
+                    mime, data = data
+                else:
+                    mime = 'image/png'
+                    if not isinstance(data, bytes) or not data.startswith(b'\x89PNG\r\n\x1a\n'):
+                        data = b''
+                self._icons[key] = (f'data:{mime};base64,' + base64.b64encode(data).decode('ascii')
+                                    if data and len(data) <= 65536 else '')
             if self._icon_queue: self._icon_wake.set()
 
     def _selection(self):
@@ -407,7 +413,7 @@ class ProcessService:
         self._deep_wake.set()
         self._icon_wake.set()
 
-    def block_trace(self, key, enabled, path=None, whole_device=False):
+    def block_trace(self, key, enabled, path=None, whole_device=False, pid_devices=False, device_paths=None):
         if system.NAME != 'Linux':
             raise ValueError('块 I/O 追踪仅支持 Linux')
         if type(enabled) is not bool:
@@ -416,13 +422,18 @@ class ProcessService:
             raise ValueError('请选择绝对路径的文件')
         if type(whole_device) is not bool or (whole_device and not path):
             raise ValueError('请选择目标设备上的文件')
+        if (type(pid_devices) is not bool or (pid_devices and path is not None)
+                or (device_paths is not None and (not pid_devices or not isinstance(device_paths, list)
+                    or any(not isinstance(item, str) or not Path(item).is_absolute() or '\x00' in item
+                           for item in device_paths)))):
+            raise ValueError('无效的进程块设备采集范围')
         key = _key(key)
         from ..platforms.linux.block_trace import BlockTrace
         with self._lock:
             if self._closed.is_set() or key != self._key:
                 raise ValueError('请重新选择要追踪的进程')
             if enabled and (self._block_trace is None or not self._block_trace.active):
-                self._block_trace = BlockTrace(key, path, whole_device)
+                self._block_trace = BlockTrace(key, path, whole_device, pid_devices, device_paths or ())
                 self._block_trace.start()
             elif not enabled and self._block_trace is not None:
                 self._block_trace.close()
@@ -440,7 +451,8 @@ class ProcessService:
             if capture.partial:
                 raise ValueError('采集不完整，无法导出')
             rows = capture.rows
-        return mqsim_text(rows, device)
+            origin = rows[0][0] if capture.pid_devices and rows else None
+        return mqsim_text(rows, device, origin)
 
 
 class AppService:

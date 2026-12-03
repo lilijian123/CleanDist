@@ -203,7 +203,7 @@ def package_metadata(records, cancel, errors):
     return tuple(enriched)
 
 
-def scan_apps(roots=None, cancel=None, progress=None):
+def scan_apps(roots=None, cancel=None, progress=None, *, include_metadata=True):
     started = time.monotonic()
     cancel = cancel or threading.Event()
     roots = None if roots is None else tuple(dict.fromkeys(Path(root) for root in roots))
@@ -245,8 +245,9 @@ def scan_apps(roots=None, cancel=None, progress=None):
                     seen_paths.add(path)
                     read(path, portable=True)
     records = select_apps(records, roots, include_unknown=roots is None)
-    if progress and not cancel.is_set():
-        progress(AppProgress('读取已安装包元数据', len(records)))
-    records = package_metadata(records, cancel, errors)
+    if include_metadata:
+        if progress and not cancel.is_set():
+            progress(AppProgress('读取已安装包元数据', len(records)))
+        records = package_metadata(records, cancel, errors)
     return AppScanResult(records,
                          tuple(errors), skipped, cancel.is_set(), time.monotonic() - started)

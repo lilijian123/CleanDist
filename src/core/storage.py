@@ -152,7 +152,7 @@ SMALL_FULL_BYTES = 64 * 1024
 
 
 def file_digest(record, cancel, sample):
-    digest = hashlib.sha256()
+    digest = hashlib.blake2b(digest_size=32)
     with checked_file(record, cancel) as (stream, live):
         if sample and live.size > SMALL_FULL_BYTES:
             tail = live.size - SAMPLE_BYTES

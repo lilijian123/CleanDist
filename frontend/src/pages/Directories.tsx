@@ -16,6 +16,7 @@ export function DirectoryPanel({mode}: {mode:'quota'|'vault'}) {
   const [page,setPage] = useState(0)
   const [paths,setPaths] = useState<string[]>([])
   const [plan,setPlan] = useState<Plan|null>(null)
+  const [confirmation,setConfirmation] = useState('')
   const [destination,setDestination] = useState('')
   const [message,setMessage] = useState('')
   const root = directories.roots.find((item)=>item.id===rootId)??directories.roots[0]
@@ -32,7 +33,7 @@ export function DirectoryPanel({mode}: {mode:'quota'|'vault'}) {
       await desktop('vault_restore',{id:plan.value.id,destination,confirmed:true})
       setMessage('已执行恢复')
     } else {
-      await desktop('vault_purge',{ids:[plan.value.id],confirmed:true})
+      await desktop('vault_purge',{ids:[plan.value.id],confirmed:true,confirmation})
       setMessage('已执行永久删除')
     }
     setPlan(null)
@@ -68,13 +69,17 @@ export function DirectoryPanel({mode}: {mode:'quota'|'vault'}) {
       <VirtualRows label="应用回收记录" rows={directories.vault} render={(item)=><div className="row justify-between">
         <span className="truncate max-w-[46%]" title={item.original}>{item.original} · {formatBytes(item.bytes)}</span><span>{item.status}</span>
         <div className="row"><button disabled={item.status!=='vaulted'||busy} onClick={()=>{setDestination(item.original);setPlan({kind:'restore',value:item})}}>恢复</button>
-          <button disabled={item.status!=='vaulted'||busy} onClick={()=>setPlan({kind:'purge',value:item})}>预览永久删除</button></div></div>}/>
+          <button className="danger" disabled={item.status!=='vaulted'||busy} onClick={()=>{setConfirmation('');setPlan({kind:'purge',value:item})}}>预览永久删除</button></div></div>}/>
     </>}
     <ErrorNotice error={!plan&&error}/><p role="status">{message}</p>
     {plan && <Confirm title={plan.kind==='purge'?'永久删除确认':plan.kind==='restore'?'恢复项目确认':'应用回收预览'}
-      confirm={plan.kind==='purge'?'永久删除':plan.kind==='restore'?'确认恢复':'确认移入'} close={()=>setPlan(null)} busy={busy} onConfirm={()=>void run(execute)}>
+      confirm={plan.kind==='purge'?'永久删除':plan.kind==='restore'?'确认恢复':'确认移入'} close={()=>setPlan(null)} busy={busy} danger={plan.kind==='purge'} required={plan.kind!=='purge'}
+      confirmDisabled={plan.kind==='purge'&&confirmation!=='删除'} onConfirm={()=>void run(execute)}>
       {plan.kind==='recycle' ? <ul className="confirm-list">{plan.value.files.map((file)=><li key={file.path}>{file.path} · {formatBytes(file.bytes)}</li>)}</ul> : <p>{plan.value.original}</p>}
-      {plan.kind==='purge' && <p className="warning">删除后无法通过应用回收站恢复。</p>}
+      {plan.kind==='purge' && <div className="stack">
+        <p className="warning">删除后无法恢复。</p>
+        <label>输入「删除」以确认 <input aria-label="永久删除确认文字" value={confirmation} onChange={(event)=>setConfirmation(event.target.value)}/></label>
+      </div>}
       {plan.kind==='restore' && <label>恢复目标 <input value={destination} onChange={(event)=>setDestination(event.target.value)}/></label>}
       <ErrorNotice error={error}/>
     </Confirm>}
