@@ -1,0 +1,130 @@
+import { lazy, Suspense, useState, type FormEvent } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { Confirm, DataFields, ErrorNotice, Pagination, Panel, useDesktop, useOperation, VirtualRows } from '../components/ui'
+import { AiPanel } from '../components/AiPanel'
+import { desktop } from '../lib/tauri'
+import { formatBytes } from '../lib/format'
+import type { Calls, Selected } from '../lib/contracts'
+import { BlockTrace } from './BlockTrace'
+
+const PerformanceChart = lazy(()=>import('../components/PerformanceChart'))
+const TraceTerminal = lazy(()=>import('../components/TraceTerminal'))
+
+const metrics = {rss:'RSS',uss:'USS',pss:'PSS',anonymous:'匿名内存',file_pss:'文件映射 PSS',shared_pss:'共享 PSS',swap:'交换区',cpu_percent:'CPU（整机）',read_bps:'读取速率',write_bps:'写入速率',threads:'线程数',resources:'文件描述符'}
+function metricValue(name:string,value?:number|null) {
+  if(value==null) return '—'
+  if (name==='cpu_percent') return value.toFixed(1)+'%'
+  if (name==='threads'||name==='resources') return value.toLocaleString()
+  return formatBytes(value)+(name.endsWith('_bps')?'/s':'')
+}
+
+function Limits({process}: {process:Selected}) {
+  const {state:{control}} = useDesktop()
+  const {run,busy,error} = useOperation()
+  const [plan,setPlan] = useState<Calls['process_limit_apply'][0] | 'clear' | null>(null)
+  const caps = control.capabilities
+  const active = control.managed.some((item)=>item.active && item.key[0]===process.key[0] && item.key[1]===process.key[1])
+  function preview(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const values = new FormData(event.currentTarget)
+    const number = (name:string,factor=1) => values.get(name) ? Number(values.get(name))*factor : undefined
+    setPlan({key:process.key,confirmed:true,cpu_cores:number('cpu'),memory_bytes:number('memory',1024**2),
+      hard_memory:values.get('hard')==='on',device:String(values.get('device')||'')||undefined,
+      read_bps:number('read',1024**2),write_bps:number('write',1024**2)})
+  }
+  return <Panel title="cgroup v2 限额">
+    <p className="muted">{caps.reason || caps.scope}</p>
+    <p className="muted">内存硬限额可能触发内核 OOM。I/O 限额按指定块设备计算。</p>
+    <form className="row" onSubmit={preview}>
+      <input type="number" name="cpu" aria-label="CPU 核心当量" placeholder="CPU 核心当量" min="0.01" step="0.01" disabled={!caps.cpu}/>
+      <input type="number" name="memory" aria-label="内存 MiB" placeholder="内存 MiB" min="1" disabled={!caps.memory}/>
+      <label><input type="checkbox" name="hard" disabled={!caps.memory}/> 硬限额</label>
+      <input name="device" aria-label="设备 major:minor" placeholder="设备 major:minor" pattern="[0-9]+:[0-9]+" disabled={!caps.io}/>
+      <input type="number" name="read" aria-label="读取 MiB/s" placeholder="读取 MiB/s" min="1" disabled={!caps.io}/>
+      <input type="number" name="write" aria-label="写入 MiB/s" placeholder="写入 MiB/s" min="1" disabled={!caps.io}/>
+      <button disabled={busy||!(caps.cpu||caps.memory||caps.io)}>预览限额</button>
+      <button type="button" disabled={busy||!active} onClick={()=>setPlan('clear')}>清除限额</button>
+    </form>
+    <ErrorNotice error={!plan && error}/>
+    {plan && <Confirm title="确认资源限额" confirm={plan==='clear'?'确认清除':'确认应用'} busy={busy} close={()=>setPlan(null)} onConfirm={()=>void run(async()=>{
+      if (plan==='clear') await desktop('process_limit_clear',{key:process.key,confirmed:true})
+      else await desktop('process_limit_apply',plan)
+      setPlan(null)
+    })}>
+      <p>{process.name} · PID {process.key[0]}</p><p>{caps.scope}</p>
+      {plan!=='clear' && <p>CPU {plan.cpu_cores??'—'} 核 · 内存 {formatBytes(plan.memory_bytes)}{plan.hard_memory?'（硬限额）':''} · 设备 {plan.device??'—'} · 读 {formatBytes(plan.read_bps)}/s · 写 {formatBytes(plan.write_bps)}/s</p>}
+      <ErrorNotice error={error}/>
+    </Confirm>}
+  </Panel>
+}
+
+function ProcessDetails({process}: {process:Selected}) {
+  const {run,busy,error} = useOperation()
+  const [stop,setStop] = useState(false)
+  const [message,setMessage] = useState('')
+  const [tab,setTab] = useState('趋势')
+  const [metric,setMetric] = useState('rss')
+  const {report,trace} = process
+  const tabs = ['趋势','内存构成','线程排行','打开文件','内存映射','文件调用跟踪']
+  const table = tab==='线程排行' ? report?.threads : tab==='打开文件' ? report?.open_files : report?.mappings
+  return <>
+    <Panel title={process.name+' · PID '+process.key[0]}>
+      <div className="row">{['rss','cpu_percent','read_bps','write_bps'].map((name)=><span className="datum" key={name}>{metrics[name as keyof typeof metrics]} <strong>{metricValue(name,report?.metrics[name]??(name==='rss'?process.rss:null))}</strong></span>)}</div>
+      <button onClick={()=>setStop(true)} disabled={busy || process.key[0]===1}>结束进程</button>
+      <p role="status">{message||process.message}</p>
+      <ErrorNotice error={!stop && error}/>
+      {stop && <Confirm title="结束进程（SIGTERM）" confirm="确认发送 SIGTERM" close={()=>setStop(false)} busy={busy} onConfirm={()=>void run(async()=>{
+        const result = await desktop('process_stop',{key:process.key,confirmed:true})
+        setMessage(result.message);setStop(false)
+      })}>
+        <p>{process.name} · PID {process.key[0]} · 创建时间 {new Date(process.key[1]*1000).toLocaleString()}</p>
+        <p>发送前由 Python 使用 pidfd 并复核 PID 和创建时间。仅发送 SIGTERM 至所选进程，使用当前用户权限。</p>
+        <ErrorNotice error={error}/>
+      </Confirm>}
+    </Panel>
+    <Panel title="资源明细">
+      <div className="row">{tabs.map((item)=><button aria-pressed={tab===item} key={item} onClick={()=>setTab(item)}>{item}</button>)}</div>
+      {tab==='趋势' && <>
+        <select aria-label="趋势指标" value={metric} onChange={(event)=>setMetric(event.target.value)}>
+          {['rss','cpu_percent','read_bps','write_bps'].map((item)=><option key={item} value={item}>{metrics[item as keyof typeof metrics]}</option>)}
+        </select>
+        <Suspense fallback={<p>加载图表…</p>}><PerformanceChart points={report?.curves[metric]??[]} metric={metric}/></Suspense>
+      </>}
+      {tab==='内存构成' && <dl className="stack">{Object.entries(metrics).map(([name,label])=><div key={name} className="row"><dt>{label}</dt><dd>{metricValue(name,report?.metrics[name])}</dd></div>)}</dl>}
+      {['线程排行','打开文件','内存映射'].includes(tab) && <DataFields label={tab} rows={table??[]}/>}
+      {tab==='文件调用跟踪' && <>
+        <button disabled={busy} onClick={()=>void run(async()=>{await desktop('process_trace',{enabled:!trace?.active})})}>{trace?.active?'停止跟踪':'开始跟踪'}</button>
+        <p className="muted">{trace?.status}</p>
+        <Suspense fallback={<p>加载跟踪…</p>}><TraceTerminal events={trace?.events??[]}/></Suspense>
+      </>}
+    </Panel>
+    <Limits process={process}/><BlockTrace process={process}/><AiPanel/>
+  </>
+}
+
+export function MemoryPage() {
+  const {state:{memory}} = useDesktop()
+  const {run,busy,error} = useOperation()
+  const [page,setPage] = useState(0)
+  const [query,setQuery] = useState('')
+  const [sort,setSort] = useState('rss')
+  const [tree,setTree] = useState(true)
+  const processes = useQuery({queryKey:['processes',page,query,sort,tree],refetchInterval:1000,
+    queryFn:()=>desktop('process_rows',{offset:page*100,limit:100,query,sort,tree})})
+  const selected = memory.selected
+  return <><h1>内存监测</h1><p className="muted">每秒采样 · 物理内存 {formatBytes(memory.total)} · 可用 {formatBytes(memory.available)} · {memory.process_count} 个进程</p>
+    <div className="columns"><Panel title="进程">
+      <div className="row"><input value={query} onChange={(event)=>{setQuery(event.target.value);setPage(0)}} placeholder="搜索进程或 PID" aria-label="搜索进程或 PID"/>
+        <select value={sort} onChange={(event)=>{setSort(event.target.value);setPage(0)}} aria-label="进程排序"><option value="rss">RSS</option><option value="pid">PID</option><option value="name">名称</option></select>
+        <label><input type="checkbox" checked={tree} onChange={(event)=>{setTree(event.target.checked);setPage(0)}}/> 进程树</label></div>
+      <ErrorNotice error={error||processes.error}/>
+      <VirtualRows rows={processes.data?.rows??[]} label="进程列表" height={520} rowHeight={48} render={(row)=>
+        <button disabled={busy} aria-pressed={row.key[0]===selected?.key[0]&&row.key[1]===selected?.key[1]}
+          onClick={()=>void run(async()=>{await desktop('process_select',{key:row.key})})}
+          style={{paddingInlineStart:12+Math.min(row.depth,12)*12}} className="truncate text-left">
+          {row.name} · {row.key[0]} · {formatBytes(row.rss)}
+        </button>}/>
+      <Pagination result={processes.data} page={page} change={setPage}/>
+    </Panel><div>{selected ? <ProcessDetails key={selected.key.join(':')} process={selected}/> : <Panel title="资源明细"><p className="muted">选择一个进程查看资源明细。</p></Panel>}</div></div>
+  </>
+}

@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -35,9 +36,12 @@ def run_workload(root, duration=120):
 
 def launch_demo(root, duration=120):
     from ..platforms import system
-    executable = system.python_executable()
+    if getattr(sys, 'frozen', False):
+        arguments = [sys.executable, '--demo-workload', str(root)]
+    else:
+        arguments = [system.python_executable(), str(Path(__file__).resolve()), '--directory', str(root)]
     return subprocess.Popen(
-        [executable, str(Path(__file__).resolve()), '--directory', str(root), '--duration', str(duration)],
+        [*arguments, '--duration', str(duration)],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         **system.process_options(),
     )
